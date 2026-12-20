@@ -1,0 +1,754 @@
+{
+  "schema_version": 1,
+  "verified_tree_sha": "ef7a2a7f8cc560b99e4b9226590b6cc00c9acd66",
+  "base_repo": "https://github.com/stew675/llama.cpp.git",
+  "base_branch": "rdna-boosts",
+  "base_sha": "555cd5804a0364d0416b0d15779740e77474645e",
+  "chonk_reference_repo": "https://github.com/V3sr/chonk.cpp",
+  "chonk_reference_sha": "18c72893f4c44b520a93840b1ea29c7e1ce7",
+  "hardware": {
+    "gpu": "AMD Radeon AI PRO R9700",
+    "arch": "gfx1201",
+    "vram_mib": 32624,
+    "cpu": "AMD Ryzen 9 5900X 12-Core Processor",
+    "ram_gib": 121
+  },
+  "software": {
+    "rocm_version": "10.2.0",
+    "rocm_path": "/opt/rocm/core-10.2",
+    "hip_compiler": "AMD clang version 24.0.0git (/opt/rocm/core-10.2/lib/llvm/bin/clang)",
+    "build_type": "Release",
+    "ggml_hip": true,
+    "ggml_vulkan": true,
+    "ggml_native": true,
+    "moe_expert_cache_cu_diff_bytes": 0
+  },
+  "models": {
+    "nemochonk_nano_95b": {
+      "base": "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf",
+      "draft": "mtp-NemoChonk-Nano-Q3Kout-Q2Kexp.gguf",
+      "mmproj": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+      "ctx_size": 262144,
+      "kv_type": "q8_0",
+      "batch_size": 2048,
+      "ubatch_size": 1024,
+      "spec_type": "draft-mtp",
+      "spec_draft_n_max": 2
+    },
+    "nemochonk_flash_422b_default_check": {
+      "base": "NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf",
+      "ctx_size": 98304,
+      "moe_cache_mib": 16000,
+      "limit_host_experts": 92,
+      "upstream_moe_cache": false
+    }
+  },
+  "stage_comparison": {
+    "core_hip_rdna_cache_19600": {
+      "moe_cache_mib": 19600,
+      "load_s": null,
+      "vram_after_load_mib": 29882.6,
+      "vram_total_mib": 32624.0,
+      "results": {
+        "quicksort_t1": {
+          "prompt_n": 32,
+          "prompt_tps": 41.23,
+          "predicted_n": 1024,
+          "decode_tps": 34.86,
+          "draft_n": 971,
+          "draft_n_accepted": 537,
+          "accept_rate_pct": 55.3
+        },
+        "quicksort_t0": {
+          "prompt_n": 4,
+          "prompt_tps": 11.76,
+          "predicted_n": 1024,
+          "decode_tps": 37.32,
+          "draft_n": 919,
+          "draft_n_accepted": 562,
+          "accept_rate_pct": 61.15
+        },
+        "rag_synthesis_t0": {
+          "prompt_n": 4118,
+          "prompt_tps": 736.04,
+          "predicted_n": 512,
+          "decode_tps": 34.79,
+          "draft_n": 458,
+          "draft_n_accepted": 282,
+          "accept_rate_pct": 61.57
+        }
+      },
+      "note": "Core HIP ports (GDP3 compact + GPU argmax + reduced draft head) on default rdna-boosts moe-expert-cache (19600 MiB)"
+    },
+    "upstream_moe_cache_20200": {
+      "moe_cache_mib": 20200,
+      "load_s": 24.41,
+      "vram_after_load_mib": 30878.5,
+      "vram_total_mib": 32624.0,
+      "results": {
+        "quicksort_t1": {
+          "prompt_n": 32,
+          "prompt_tps": 25.16,
+          "predicted_n": 1024,
+          "decode_tps": 37.54,
+          "draft_n": 971,
+          "draft_n_accepted": 537,
+          "accept_rate_pct": 55.3
+        },
+        "quicksort_t0": {
+          "prompt_n": 4,
+          "prompt_tps": 12.64,
+          "predicted_n": 1024,
+          "decode_tps": 39.24,
+          "draft_n": 919,
+          "draft_n_accepted": 562,
+          "accept_rate_pct": 61.15
+        },
+        "rag_synthesis_t0_r1": {
+          "prompt_n": 4118,
+          "prompt_tps": 461.31,
+          "predicted_n": 512,
+          "decode_tps": 37.73,
+          "draft_n": 458,
+          "draft_n_accepted": 282,
+          "accept_rate_pct": 61.57
+        },
+        "quicksort_t0_r2": {
+          "prompt_n": 32,
+          "prompt_tps": 89.34,
+          "predicted_n": 1024,
+          "decode_tps": 39.51,
+          "draft_n": 919,
+          "draft_n_accepted": 562,
+          "accept_rate_pct": 61.15
+        },
+        "rag_synthesis_t0_r2": {
+          "prompt_n": 4,
+          "prompt_tps": 51.33,
+          "predicted_n": 512,
+          "decode_tps": 37.5,
+          "draft_n": 464,
+          "draft_n_accepted": 279,
+          "accept_rate_pct": 60.13
+        }
+      },
+      "note": "Wave 2 (wave32 internal cache ops + --upstream-moe-cache + after_lookup prefetch + early ballot, 20200 MiB)"
+    },
+    "full_overlay_default_20200": {
+      "moe_cache_mib": 20200,
+      "load_s": 24.35,
+      "vram_after_load_mib": 30879.4,
+      "vram_total_mib": 32624.0,
+      "results": {
+        "car_wash_t0": {
+          "prompt_n": 37,
+          "prompt_tps": 25.51,
+          "predicted_n": 108,
+          "decode_tps": 35.68,
+          "draft_n": 104,
+          "draft_n_accepted": 56,
+          "accept_rate_pct": 53.85
+        },
+        "quicksort_t0": {
+          "prompt_n": 32,
+          "prompt_tps": 97.85,
+          "predicted_n": 1024,
+          "decode_tps": 38.96,
+          "draft_n": 919,
+          "draft_n_accepted": 562,
+          "accept_rate_pct": 61.15
+        },
+        "quicksort_t1": {
+          "prompt_n": 4,
+          "prompt_tps": 65.49,
+          "predicted_n": 1024,
+          "decode_tps": 36.53,
+          "draft_n": 967,
+          "draft_n_accepted": 539,
+          "accept_rate_pct": 55.74
+        },
+        "rag_synthesis_t0": {
+          "prompt_n": 4118,
+          "prompt_tps": 857.28,
+          "predicted_n": 512,
+          "decode_tps": 37.54,
+          "draft_n": 456,
+          "draft_n_accepted": 283,
+          "accept_rate_pct": 62.06
+        }
+      },
+      "note": "Full overlay (selective MXFP4 prefill streaming + lookahead + split-join + max-in-graph=32 + NT fill + verify bucketing, 20200 MiB)",
+      "env": {
+        "LLAMA_DRAFT_GPU_ARGMAX": "1",
+        "LLAMA_MOE_CACHE_STATS": "1",
+        "LLAMA_NEMOCHONK_GDP3": "compact",
+        "LLAMA_TARGET_GREEDY_ARGMAX": "1",
+        "LLAMA_UPCAST_BF16_1D": "1",
+        "LLAMA_UPSTREAM_MOE_CACHE": "1",
+        "ROCBLAS_USE_HIPBLASLT": "0"
+      },
+      "parity": {
+        "car_wash_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            78,
+            78
+          ],
+          "len_reasoning": [
+            351,
+            351
+          ]
+        },
+        "quicksort_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            0,
+            0
+          ],
+          "len_reasoning": [
+            4045,
+            4045
+          ]
+        },
+        "rag_synthesis_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            377,
+            377
+          ],
+          "len_reasoning": [
+            1548,
+            1548
+          ]
+        }
+      },
+      "moe_cache_stats": {
+        "layers": 28,
+        "tokens": 3735,
+        "lookups": 784972,
+        "hits": 734308,
+        "gpu_misses": 50664,
+        "cpu_misses": 0,
+        "hit_rate_pct": 93.5457570461112,
+        "h2d_bytes": 169336111104,
+        "h2d_mib_per_tok": 43.2373493975904,
+        "prefetch_issued": 50664,
+        "prefetch_hits": 734308,
+        "prefetch_bytes": 169336111104,
+        "prefill_stream_batches": 4,
+        "prefill_layers_staged": 112,
+        "prefill_h2d_bytes": 86839045120,
+        "prefill_d2d_bytes": 70991216640,
+        "prefill_cached_pairs_reused": 21240,
+        "prefill_h2d_pairs": 25979,
+        "prefill_leased_mib": 3270.375,
+        "prefill_fallback_count": 0,
+        "prefill_selective": 1,
+        "prefill_lookahead": 1,
+        "prefill_selected_pairs": 41619,
+        "prefill_skipped_pairs": 15725,
+        "prefill_prestaged_pairs": 25080,
+        "prefill_prestage_hit_pairs": 19480,
+        "prefill_ids_sync_ms": 3802.279,
+        "prefill_stage_ms": 110.228,
+        "prefill_drain_ms": 0.008
+      }
+    }
+  },
+  "ablations": {
+    "ablation_nolookahead_20200": {
+      "moe_cache_mib": 20200,
+      "load_s": 24.42,
+      "vram_after_load_mib": 30879.4,
+      "vram_total_mib": 32624.0,
+      "results": {
+        "rag_synthesis_t0": {
+          "prompt_n": 4118,
+          "prompt_tps": 565.94,
+          "predicted_n": 512,
+          "decode_tps": 37.21,
+          "draft_n": 458,
+          "draft_n_accepted": 282,
+          "accept_rate_pct": 61.57
+        }
+      },
+      "note": "LLAMA_MOE_PREFILL_STREAM_LOOKAHEAD=0 (proves lookahead prestaging drives 4k prefill from 565.94 -> 857.28 t/s)",
+      "env": {
+        "LLAMA_DRAFT_GPU_ARGMAX": "1",
+        "LLAMA_MOE_CACHE_STATS": "1",
+        "LLAMA_MOE_PREFILL_STREAM": "1",
+        "LLAMA_MOE_PREFILL_STREAM_LOOKAHEAD": "0",
+        "LLAMA_MOE_PREFILL_TRACE": "1",
+        "LLAMA_NEMOCHONK_GDP3": "compact",
+        "LLAMA_TARGET_GREEDY_ARGMAX": "1",
+        "LLAMA_UPCAST_BF16_1D": "1",
+        "LLAMA_UPSTREAM_MOE_CACHE": "1",
+        "ROCBLAS_USE_HIPBLASLT": "0"
+      },
+      "parity": {
+        "rag_synthesis_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            377,
+            377
+          ],
+          "len_reasoning": [
+            1548,
+            1548
+          ]
+        }
+      },
+      "moe_cache_stats": {
+        "layers": 28,
+        "tokens": 711,
+        "lookups": 153266,
+        "hits": 140032,
+        "gpu_misses": 13234,
+        "cpu_misses": 0,
+        "hit_rate_pct": 91.3653386922083,
+        "h2d_bytes": 44232474624,
+        "h2d_mib_per_tok": 59.329641350211,
+        "prefetch_issued": 13234,
+        "prefetch_hits": 140032,
+        "prefetch_bytes": 44232474624,
+        "prefill_stream_batches": 4,
+        "prefill_layers_staged": 112,
+        "prefill_h2d_bytes": 127198851072,
+        "prefill_d2d_bytes": 11915427840,
+        "prefill_cached_pairs_reused": 3565,
+        "prefill_h2d_pairs": 38054,
+        "prefill_leased_mib": 3270.375,
+        "prefill_fallback_count": 0,
+        "prefill_selective": 1,
+        "prefill_lookahead": 0,
+        "prefill_selected_pairs": 41619,
+        "prefill_skipped_pairs": 15725,
+        "prefill_prestaged_pairs": 0,
+        "prefill_prestage_hit_pairs": 0,
+        "prefill_ids_sync_ms": 5820.258,
+        "prefill_stage_ms": 41.411,
+        "prefill_drain_ms": 0.01
+      }
+    },
+    "ablation_nosplitjoin_20200": {
+      "moe_cache_mib": 20200,
+      "load_s": 24.78,
+      "vram_after_load_mib": 30879.6,
+      "vram_total_mib": 32624.0,
+      "results": {
+        "quicksort_t0": {
+          "prompt_n": 32,
+          "prompt_tps": 33.48,
+          "predicted_n": 1024,
+          "decode_tps": 39.36,
+          "draft_n": 919,
+          "draft_n_accepted": 562,
+          "accept_rate_pct": 61.15
+        },
+        "quicksort_t1": {
+          "prompt_n": 4,
+          "prompt_tps": 65.06,
+          "predicted_n": 1024,
+          "decode_tps": 37.66,
+          "draft_n": 971,
+          "draft_n_accepted": 537,
+          "accept_rate_pct": 55.3
+        },
+        "rag_synthesis_t0": {
+          "prompt_n": 4118,
+          "prompt_tps": 763.07,
+          "predicted_n": 512,
+          "decode_tps": 37.83,
+          "draft_n": 456,
+          "draft_n_accepted": 283,
+          "accept_rate_pct": 62.06
+        }
+      },
+      "note": "LLAMA_MOE_CACHE_SPLIT_JOIN=0 (higher decode on R9700: quicksort_t0 39.36 t/s, quicksort_t1 37.66 t/s, rag_synthesis_t0 37.83 t/s)",
+      "env": {
+        "LLAMA_DRAFT_GPU_ARGMAX": "1",
+        "LLAMA_MOE_CACHE_SPLIT_JOIN": "0",
+        "LLAMA_MOE_CACHE_STATS": "1",
+        "LLAMA_NEMOCHONK_GDP3": "compact",
+        "LLAMA_TARGET_GREEDY_ARGMAX": "1",
+        "LLAMA_UPCAST_BF16_1D": "1",
+        "LLAMA_UPSTREAM_MOE_CACHE": "1",
+        "ROCBLAS_USE_HIPBLASLT": "0"
+      },
+      "parity": {
+        "quicksort_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            0,
+            0
+          ],
+          "len_reasoning": [
+            4045,
+            4045
+          ]
+        },
+        "rag_synthesis_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            377,
+            377
+          ],
+          "len_reasoning": [
+            1548,
+            1548
+          ]
+        }
+      },
+      "moe_cache_stats": {
+        "layers": 28,
+        "tokens": 3581,
+        "lookups": 753172,
+        "hits": 705061,
+        "gpu_misses": 48111,
+        "cpu_misses": 0,
+        "hit_rate_pct": 93.6122160675118,
+        "h2d_bytes": 160803127296,
+        "h2d_mib_per_tok": 42.8242983803407,
+        "prefetch_issued": 48111,
+        "prefetch_hits": 705061,
+        "prefetch_bytes": 160803127296,
+        "prefill_stream_batches": 4,
+        "prefill_layers_staged": 112,
+        "prefill_h2d_bytes": 87571013632,
+        "prefill_d2d_bytes": 70991216640,
+        "prefill_cached_pairs_reused": 21240,
+        "prefill_h2d_pairs": 26198,
+        "prefill_leased_mib": 3270.375,
+        "prefill_fallback_count": 0,
+        "prefill_selective": 1,
+        "prefill_lookahead": 1,
+        "prefill_selected_pairs": 41619,
+        "prefill_skipped_pairs": 15725,
+        "prefill_prestaged_pairs": 25080,
+        "prefill_prestage_hit_pairs": 19261,
+        "prefill_ids_sync_ms": 4393.846,
+        "prefill_stage_ms": 112.847,
+        "prefill_drain_ms": 0.008
+      }
+    },
+    "ablation_ctas4_20200": {
+      "moe_cache_mib": 20200,
+      "load_s": 24.51,
+      "vram_after_load_mib": 30879.7,
+      "vram_total_mib": 32624.0,
+      "results": {
+        "quicksort_t0": {
+          "prompt_n": 32,
+          "prompt_tps": 32.85,
+          "predicted_n": 1024,
+          "decode_tps": 37.82,
+          "draft_n": 919,
+          "draft_n_accepted": 562,
+          "accept_rate_pct": 61.15
+        },
+        "quicksort_t1": {
+          "prompt_n": 4,
+          "prompt_tps": 59.12,
+          "predicted_n": 1024,
+          "decode_tps": 36.2,
+          "draft_n": 971,
+          "draft_n_accepted": 537,
+          "accept_rate_pct": 55.3
+        },
+        "rag_synthesis_t0": {
+          "prompt_n": 4118,
+          "prompt_tps": 774.17,
+          "predicted_n": 512,
+          "decode_tps": 35.89,
+          "draft_n": 456,
+          "draft_n_accepted": 283,
+          "accept_rate_pct": 62.06
+        }
+      },
+      "note": "LLAMA_MOE_CACHE_FILL_CTAS=4 (slower than default fill CTAs on R9700)",
+      "env": {
+        "LLAMA_DRAFT_GPU_ARGMAX": "1",
+        "LLAMA_MOE_CACHE_FILL_CTAS": "4",
+        "LLAMA_MOE_CACHE_STATS": "1",
+        "LLAMA_NEMOCHONK_GDP3": "compact",
+        "LLAMA_TARGET_GREEDY_ARGMAX": "1",
+        "LLAMA_UPCAST_BF16_1D": "1",
+        "LLAMA_UPSTREAM_MOE_CACHE": "1",
+        "ROCBLAS_USE_HIPBLASLT": "0"
+      },
+      "parity": {
+        "quicksort_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            0,
+            0
+          ],
+          "len_reasoning": [
+            4045,
+            4045
+          ]
+        },
+        "rag_synthesis_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            377,
+            377
+          ],
+          "len_reasoning": [
+            1548,
+            1548
+          ]
+        }
+      },
+      "moe_cache_stats": {
+        "layers": 28,
+        "tokens": 3581,
+        "lookups": 753172,
+        "hits": 705061,
+        "gpu_misses": 48111,
+        "cpu_misses": 0,
+        "hit_rate_pct": 93.6122160675118,
+        "h2d_bytes": 160803127296,
+        "h2d_mib_per_tok": 42.8242983803407,
+        "prefetch_issued": 48111,
+        "prefetch_hits": 705061,
+        "prefetch_bytes": 160803127296,
+        "prefill_stream_batches": 4,
+        "prefill_layers_staged": 112,
+        "prefill_h2d_bytes": 87571013632,
+        "prefill_d2d_bytes": 70991216640,
+        "prefill_cached_pairs_reused": 21240,
+        "prefill_h2d_pairs": 26198,
+        "prefill_leased_mib": 3270.375,
+        "prefill_fallback_count": 0,
+        "prefill_selective": 1,
+        "prefill_lookahead": 1,
+        "prefill_selected_pairs": 41619,
+        "prefill_skipped_pairs": 15725,
+        "prefill_prestaged_pairs": 25080,
+        "prefill_prestage_hit_pairs": 19261,
+        "prefill_ids_sync_ms": 3824.802,
+        "prefill_stage_ms": 111.305,
+        "prefill_drain_ms": 0.008
+      }
+    },
+    "ablation_cache_20800": {
+      "moe_cache_mib": 20800,
+      "load_s": 24.54,
+      "vram_after_load_mib": 31480.0,
+      "vram_total_mib": 32624.0,
+      "results": {
+        "car_wash_t0": {
+          "prompt_n": 37,
+          "prompt_tps": 25.37,
+          "predicted_n": 108,
+          "decode_tps": 35.99,
+          "draft_n": 104,
+          "draft_n_accepted": 56,
+          "accept_rate_pct": 53.85
+        },
+        "quicksort_t0": {
+          "prompt_n": 32,
+          "prompt_tps": 96.67,
+          "predicted_n": 1024,
+          "decode_tps": 39.16,
+          "draft_n": 919,
+          "draft_n_accepted": 562,
+          "accept_rate_pct": 61.15
+        },
+        "quicksort_t1": {
+          "prompt_n": 4,
+          "prompt_tps": 65.46,
+          "predicted_n": 1024,
+          "decode_tps": 35.63,
+          "draft_n": 967,
+          "draft_n_accepted": 539,
+          "accept_rate_pct": 55.74
+        },
+        "rag_synthesis_t0": {
+          "prompt_n": 4118,
+          "prompt_tps": 799.34,
+          "predicted_n": 512,
+          "decode_tps": 37.46,
+          "draft_n": 456,
+          "draft_n_accepted": 283,
+          "accept_rate_pct": 62.06
+        }
+      },
+      "note": "Full overlay with 20800 MiB MoE cache (VRAM 31480.0 / 32624.0 MiB, hit rate 93.92%)",
+      "env": {
+        "LLAMA_DRAFT_GPU_ARGMAX": "1",
+        "LLAMA_MOE_CACHE_STATS": "1",
+        "LLAMA_NEMOCHONK_GDP3": "compact",
+        "LLAMA_TARGET_GREEDY_ARGMAX": "1",
+        "LLAMA_UPCAST_BF16_1D": "1",
+        "LLAMA_UPSTREAM_MOE_CACHE": "1",
+        "ROCBLAS_USE_HIPBLASLT": "0"
+      },
+      "parity": {
+        "car_wash_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            78,
+            78
+          ],
+          "len_reasoning": [
+            351,
+            351
+          ]
+        },
+        "quicksort_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            0,
+            0
+          ],
+          "len_reasoning": [
+            4045,
+            4045
+          ]
+        },
+        "rag_synthesis_t0": {
+          "exact_content": true,
+          "exact_reasoning": true,
+          "len_content": [
+            377,
+            377
+          ],
+          "len_reasoning": [
+            1548,
+            1548
+          ]
+        }
+      },
+      "moe_cache_stats": {
+        "layers": 28,
+        "tokens": 3735,
+        "lookups": 784972,
+        "hits": 737234,
+        "gpu_misses": 47738,
+        "cpu_misses": 0,
+        "hit_rate_pct": 93.9185091952324,
+        "h2d_bytes": 159556435968,
+        "h2d_mib_per_tok": 40.7402610441767,
+        "prefetch_issued": 47738,
+        "prefetch_hits": 737234,
+        "prefetch_bytes": 159556435968,
+        "prefill_stream_batches": 4,
+        "prefill_layers_staged": 112,
+        "prefill_h2d_bytes": 85017257984,
+        "prefill_d2d_bytes": 73504653312,
+        "prefill_cached_pairs_reused": 21992,
+        "prefill_h2d_pairs": 25434,
+        "prefill_leased_mib": 3270.375,
+        "prefill_fallback_count": 0,
+        "prefill_selective": 1,
+        "prefill_lookahead": 1,
+        "prefill_selected_pairs": 41619,
+        "prefill_skipped_pairs": 15725,
+        "prefill_prestaged_pairs": 25832,
+        "prefill_prestage_hit_pairs": 20025,
+        "prefill_ids_sync_ms": 4163.882,
+        "prefill_stage_ms": 109.177,
+        "prefill_drain_ms": 0.007
+      }
+    }
+  },
+  "greedy_parity": {
+    "car_wash_t0": {
+      "exact_content": true,
+      "exact_reasoning": true,
+      "len_content": [
+        78,
+        78
+      ],
+      "len_reasoning": [
+        351,
+        351
+      ]
+    },
+    "quicksort_t0": {
+      "exact_content": true,
+      "exact_reasoning": true,
+      "len_content": [
+        0,
+        0
+      ],
+      "len_reasoning": [
+        4045,
+        4045
+      ]
+    },
+    "rag_synthesis_t0": {
+      "exact_content": true,
+      "exact_reasoning": true,
+      "len_content": [
+        377,
+        377
+      ],
+      "len_reasoning": [
+        1548,
+        1548
+      ]
+    }
+  },
+  "moe_cache_stats": {
+    "layers": 28,
+    "tokens": 3735,
+    "lookups": 784972,
+    "hits": 734308,
+    "gpu_misses": 50664,
+    "cpu_misses": 0,
+    "hit_rate_pct": 93.5457570461112,
+    "h2d_bytes": 169336111104,
+    "h2d_mib_per_tok": 43.2373493975904,
+    "prefetch_issued": 50664,
+    "prefetch_hits": 734308,
+    "prefetch_bytes": 169336111104,
+    "prefill_stream_batches": 4,
+    "prefill_layers_staged": 112,
+    "prefill_h2d_bytes": 86839045120,
+    "prefill_d2d_bytes": 70991216640,
+    "prefill_cached_pairs_reused": 21240,
+    "prefill_h2d_pairs": 25979,
+    "prefill_leased_mib": 3270.375,
+    "prefill_fallback_count": 0,
+    "prefill_selective": 1,
+    "prefill_lookahead": 1,
+    "prefill_selected_pairs": 41619,
+    "prefill_skipped_pairs": 15725,
+    "prefill_prestaged_pairs": 25080,
+    "prefill_prestage_hit_pairs": 19480,
+    "prefill_ids_sync_ms": 3802.279,
+    "prefill_stage_ms": 110.228,
+    "prefill_drain_ms": 0.008
+  },
+  "flash_422b_default_path_check": {
+    "upstream_moe_cache": false,
+    "load_s": 412.8,
+    "vram_after_load_mib": 31437.9,
+    "vram_total_mib": 32624.0,
+    "cache_engine_messages": [
+      "warn: --moe-cache-mib 16000 sizes this delivery's MoE expert cache as a TOTAL over the devices that hold host-resident experts (in proportion to the split) -- not upstream's llama_moe_cache, which is dormant when the delivery is applied; 0 disables the cache.  Per-device spelling: MOE_EXPERT_CACHE_MIB.",
+      "0.12.664.070 I resolve_total_locked: MOE_EXPERT_CACHE_MIB_TOTAL: 16000 MiB total -> 16000 MiB on 1 device(s), in proportion to each device's host-resident expert bytes (99792 MiB over the split); MOE_EXPERT_CACHE_MIB is the per-device spelling and wins over this."
+    ],
+    "results": {
+      "car_wash_t0": {
+        "prompt_n": 37,
+        "prompt_tps": 6.49,
+        "predicted_n": 109,
+        "decode_tps": 17.48
+      }
+    }
+  }
+}

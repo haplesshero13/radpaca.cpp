@@ -1,0 +1,298 @@
+From a2240a4fe4da7202da32bb13ce7bb8fb2a960f78 Mon Sep 17 00:00:00 2001
+From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:14:34 +0000
+Subject: [PATCH] perf(nemochonk): port after_lookup MoE prefetch overlap and
+ cache_fill early ballot for HIP
+
+---
+ ggml/src/ggml-cuda/internal-ops.cu | 19 +++++++++-
+ src/llama-graph.cpp                | 20 ++++++++---
+ src/llama-graph.h                  |  6 ++--
+ src/llama-moe-cache.cpp            | 13 +++++++
+ src/llama-moe-cache.h              |  3 ++
+ src/models/models.h                |  3 +-
+ src/models/nemochonk.cpp           | 57 +++++++++++++++++++++---------
+ 7 files changed, 96 insertions(+), 25 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 343c994d1f7c24eb315896eb15e24b4c791295fb..948966fe46990be87d342311b829f160b96b0261 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -529,10 +529,27 @@ static __global__ void cache_fill(
+     ggml_cuda_pdl_lc();
+     ggml_cuda_pdl_sync();
+ 
++    // The copy list is sparse. Vote on up to a warp of entries at once, after
++    // the producer dependency. A negative first entry alone is not a hit-only layer.
++    const int lane = threadIdx.x % WARP_SIZE;
++    int first = 0;
++    while (true) {
++        const int k = first + lane;
++        const ggml_cuda_thread_mask_t mask = ggml_cuda_ballot(k < n && fills[n + k] >= 0);
++        if (mask != 0) {
++            first += __ffsll((long long) mask) - 1;
++            break;
++        }
++        first += WARP_SIZE;
++        if (first >= n) {
++            return;
++        }
++    }
++
+     const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+     const int64_t di = (int64_t) gridDim.x*blockDim.x;
+ 
+-    for (int k = 0; k < n; ++k) {
++    for (int k = first; k < n; ++k) {
+         const int32_t src_row = fills[n + k];
+         if (src_row < 0) {
+             continue;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b184c2e9dcad6f340761ceeaf006aadb72ec6ad0..1d99a994d1fd6861aa44696e881feea31d2aad96 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2503,7 +2503,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         const std::function<void()> & after_lookup) const {
+     return build_moe_ffn(
+         cur,
+         gate_inp,  /* gate_inp_b  */ nullptr,
+@@ -2523,7 +2524,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         /* gate_up_exps_b */ nullptr,
+         selected_experts_in,
+         post_exp_norm,
+-        post_exp_norm_eps
++        post_exp_norm_eps,
++        after_lookup
+     );
+ }
+ 
+@@ -2550,7 +2552,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+          ggml_tensor * gate_up_exps_b,
+          ggml_tensor * selected_experts_in,
+          ggml_tensor * post_exp_norm,
+-               float   post_exp_norm_eps) const {
++               float   post_exp_norm_eps,
++         const std::function<void()> & after_lookup) const {
+     const llm_arch arch = model.arch;
+     const int64_t n_embd   = cur->ne[0];
+     const int64_t n_tokens = cur->ne[1];
+@@ -2713,12 +2716,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+ 
+     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
+-    ggml_build_forward_expand(gf, cur);
++    if (!after_lookup) {
++        ggml_build_forward_expand(gf, cur);
++    }
+ 
+     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+ 
++    // Build independent work between the device cache fills and their first consumer.
++    // This is synchronous graph construction, never a CUDA host callback.
++    if (after_lookup) {
++        after_lookup();
++        ggml_build_forward_expand(gf, cur);
++    }
++
+     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+ 
+     if (weight_before_ffn) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 00448c8d2786837c9d96b7dedee24bd74e0492e8..04343a5769273485c3c63e2b3b63b5bcb0c73d78 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1399,7 +1399,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             const std::function<void()> & after_lookup = {}) const;
+ 
+     ggml_tensor * build_moe_ffn(
+              ggml_tensor * cur,
+@@ -1424,7 +1425,8 @@ struct llm_graph_context {
+              ggml_tensor * gate_up_exps_b = nullptr,
+              ggml_tensor * selected_experts_in = nullptr,
+              ggml_tensor * post_exp_norm = nullptr,
+-                   float   post_exp_norm_eps = 1e-5f) const;
++                   float   post_exp_norm_eps = 1e-5f,
++             const std::function<void()> & after_lookup = {}) const;
+ 
+     //
+     // inputs
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 2c1969ed8dba8ba8e842132d5d2b7e94743a9bc1..b2ddc12a2c7067d0ca702be293009166905e6033 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1207,10 +1207,15 @@ struct llama_moe_cache::impl {
+     bool borrow_warned = false; // the banks moved between small ubatches
+ 
+     int32_t n_layer_main = 0; // without the nextn layers
++    bool    prefetch     = true; // LLAMA_CHONK_MOE_PREFETCH: overlap independent work between device cache fills and their consumer
+ 
+     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
+             n_layer_main((int32_t) model.hparams.n_layer()) {
++        if (const char * env = getenv("LLAMA_CHONK_MOE_PREFETCH")) {
++            prefetch = *env == '\0' || (strcmp(env, "0") != 0 && strcmp(env, "false") != 0 && strcmp(env, "off") != 0 &&
++                                        strcmp(env, "FALSE") != 0 && strcmp(env, "OFF") != 0);
++        }
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+@@ -2919,6 +2924,14 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
+     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
+ }
+ 
++bool llama_moe_cache::can_prefetch(const llm_graph_context & g, int32_t il) const {
++    if (g.cparams.moe_random_routing || il < 0 || size_t(il) >= pimpl->layers.size()) {
++        return false;
++    }
++    const int32_t ig = pimpl->layers[il].ig;
++    return pimpl->prefetch && ig >= 0 && pimpl->lookup_in_graph(g, ig);
++}
++
+ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
+     const int32_t il = layer.il;
+     ggml_context * ctx0 = g.ctx0;
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index aa581c716713ccf007b900e7e3453bf5086ad68c..0bb5f6fdc014a050301ea344e5b267e543a747f4 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -74,6 +74,9 @@ public:
+ 
+     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
+ 
++    // true only for a device lookup with side-stream fills (LLAMA_CHONK_MOE_PREFETCH, default on when cache is active)
++    bool can_prefetch(const llm_graph_context & g, int32_t il) const;
++
+     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
+     //    returns no slots if the layer does not read its experts from the cache for this ubatch
+     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+diff --git a/src/models/models.h b/src/models/models.h
+index 1093498c0492deeb979afa6efe04e8dc8bba26fd..ae32213e5cff9a98d0b85216c2424f0b6ad541f2 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1758,7 +1758,8 @@ struct llama_model_nemochonk : public llama_model_base {
+         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
+         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
+         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+-        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
++        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il,
++                const std::function<ggml_tensor *()> & mixer = {});
+         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+     };
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index a61dad8b987716165715cfae150c2af6cb7b1545..b0a58d13e60913189cb9742cec9e4564348bcd0f 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -1,6 +1,7 @@
+ #include "models.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
++#include "llama-moe-cache.h"
+ 
+ #include <algorithm>
+ #include <cstdlib>
+@@ -255,17 +256,20 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+         cb(cur, "attn_norm", il);
+         ggml_build_forward_expand(gf, cur);
+-        if (hparams.is_recr(il)) {
+-            cur = build_gdp(inp->get_recr(), cur, il);
++        auto mixer = [&]() -> ggml_tensor * {
++            auto * mixed = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
++            write(l.hc_attn_mix, l.hc_attn_write, mixed);
++            return l.ffn_norm ? read(l.hc_ffn_read, l.ffn_norm, il) : nullptr;
++        };
++        // Only the trunk has shortcut_moe_pos1. Both logits and latent use the original
++        // shortcut. Only the shared FFN needs the updated streams.
++        if (l.ffn_norm && shortcut && moe_cache && moe_cache->can_prefetch(*this, il)) {
++            cur = build_moe(nullptr, shortcut, il, mixer);
+         } else {
+-            cur = build_mqa(inp, cur, il);
+-        }
+-        write(l.hc_attn_mix, l.hc_attn_write, cur);
+-        if (l.ffn_norm) {
+-            cur = read(l.hc_ffn_read, l.ffn_norm, il);
+-            if (shortcut) {
++            cur = mixer();
++            if (l.ffn_norm && shortcut) {
+                 cur = build_moe(cur, shortcut, il);
+-            } else {
++            } else if (l.ffn_norm) {
+                 cur = build_ffn(cur,
+                         l.ffn_up,   nullptr,
+                         nullptr,    nullptr,
+@@ -273,6 +277,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+                         nullptr,
+                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+             }
++        }
++        if (l.ffn_norm) {
+             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+         }
+         cb(streams, "l_out", il);
+@@ -316,10 +322,30 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
+     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
+ }
+ 
+-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
++ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il,
++        const std::function<ggml_tensor *()> & mixer) {
+     const auto & l = model.layers[il];
+     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
++    auto build_shared = [&](ggml_tensor * input) {
++        return build_ffn(input,
++                l.ffn_up_shexp,   nullptr,
++                nullptr,          nullptr,
++                l.ffn_down_shexp, nullptr,
++                nullptr,
++                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
++    };
++    ggml_tensor * shared = nullptr;
++    std::function<void()> after_lookup;
++    if (mixer) {
++        after_lookup = [&]() {
++            x = mixer();
++            ggml_build_forward_expand(gf, x);
++            // Schedule the dense branch before the routed pass consumes filled slots.
++            shared = build_shared(x);
++            ggml_build_forward_expand(gf, shared);
++        };
++    }
+     latent = build_moe_ffn(latent,
+             l.ffn_gate_inp,
+             l.ffn_up_exps,
+@@ -330,14 +356,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+             hparams.expert_weights_scale,
+             (llama_expert_gating_func_type) hparams.expert_gating_func,
+-            il, logits);
++            il, logits, nullptr, nullptr, nullptr, 1e-5f, after_lookup);
+     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+-    auto * shared = build_ffn(x,
+-            l.ffn_up_shexp,   nullptr,
+-            nullptr,          nullptr,
+-            l.ffn_down_shexp, nullptr,
+-            nullptr,
+-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
++    if (!shared) {
++        shared = build_shared(x);
++    }
+     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+ }
+ 
+-- 
+2.53.0
+

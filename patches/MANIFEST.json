@@ -1,0 +1,110 @@
+{
+  "base_repo": "https://github.com/stew675/llama.cpp.git",
+  "base_branch": "rdna-boosts",
+  "base_sha": "555cd5804a0364d0416b0d15779740e77474645e",
+  "chonk_reference_repo": "https://github.com/V3sr/chonk.cpp",
+  "chonk_reference_sha": "18c72893f4c44b520a93840b1ea29c7e1ce7",
+  "verified_tree_sha": "ef7a2a7f8cc560b99e4b9226590b6cc00c9acd66",
+  "bringup": [
+    {
+      "path": "patches/bringup/0001-nemochonk-nano-flash-support.patch",
+      "source_sha": "a44f93543a42d6afd675b4ee15b5c58d525424a1",
+      "sha256": "f29393237380ea9805246f52e58e6e3f08bcc76f9ee4fa28e08111d7f5cd086a",
+      "category": "bringup",
+      "summary": "Cherry-pick upstream #35028: Mistral NemoChonk Nano and Flash support onto rdna-boosts"
+    },
+    {
+      "path": "patches/bringup/0002-muse-glimmer-15-vision-video.patch",
+      "source_sha": "8140e447353b26712ae546de89f10e88a84f6e21",
+      "sha256": "d5c7c8267225073379035e993c072b3c1d2949186d804b80c265de1958237564",
+      "category": "bringup",
+      "summary": "Cherry-pick upstream #35153: Muse Glimmer 1.5 vision and video support (mtmd + converter)"
+    },
+    {
+      "path": "patches/bringup/0003-upcast-bf16-1d-and-combined-mtp.patch",
+      "source_sha": "7a97545bebf9e65a30c0155b2bcb4e3ae7bdf03d",
+      "sha256": "3d5580d6eed94521977e5a19ee9a41fac323894e7adda217e22f8764e959a9ae",
+      "category": "bringup",
+      "summary": "Add LLAMA_UPCAST_BF16_1D and allow loading combined NemoChonk base+MTP GGUFs"
+    },
+    {
+      "path": "patches/bringup/0004-nemochonk-draft-only-mtp-detect.patch",
+      "source_sha": "b13600371aff6a8cb930261e8976fd94a772cef1",
+      "sha256": "29c7469bbc94dc393827f112a8e0206c4209eeedd132d053bf1aa8471c424ba9",
+      "category": "bringup",
+      "summary": "Detect draft-only NemoChonk MTP GGUFs by missing output_norm"
+    }
+  ],
+  "steals": [
+    {
+      "path": "patches/steals/0001-hip-lightning-indexer-float2-staging.patch",
+      "source_sha": "4b101c2b00996786f0374bc665ab0943cb253ed3",
+      "sha256": "078460ba9449ed4d08e25ee220cf65a9c8f963016ea75590c794d3aeeb7cf3b4",
+      "category": "core-hip",
+      "summary": "Use float2 staging for non-F16/E4M3 keys in CUDA/HIP lightning-indexer"
+    },
+    {
+      "path": "patches/steals/0002-hip-fused-gated-delta-product-compact-rollback.patch",
+      "source_sha": "86808bd95298538eafdf25279254dd51f32cc4a4",
+      "sha256": "e8d1a6e68ac816459251861ac974f4d018d647134f8b76ecdf5af513e2cd8cfe",
+      "category": "core-hip",
+      "summary": "Port fused GATED_DELTA_PRODUCT, compact state, and rollback for HIP"
+    },
+    {
+      "path": "patches/steals/0003-hip-token-only-gpu-argmax.patch",
+      "source_sha": "b971d698a77f6b2aad404f894d8d598b9a14c478",
+      "sha256": "37e6b3df7ee317d346d76a089c3bf282acf2e81b7a8a17cd755877a58c6f637e",
+      "category": "core-hip",
+      "summary": "Port token-only GPU argmax for draft and greedy target sampling"
+    },
+    {
+      "path": "patches/steals/0004-nemochonk-draft-output-vocab-map.patch",
+      "source_sha": "595e4a85134cf13187d51f2bd117f245b0ac4810",
+      "sha256": "1d2cb4319da5638c5a64f6f2baef5b9c7ee95e79ed675616c5db1f6c9661933e",
+      "category": "core-hip",
+      "summary": "Support nemochonk.draft_output_vocab_map reduced draft output head"
+    },
+    {
+      "path": "patches/steals/0005-hip-wave32-internal-cache-ops-optin.patch",
+      "source_sha": "8ebdda6a1d87f70850d551c87635a14f0653c205",
+      "sha256": "47a68f02301e133793b974e287f8e5e30a9b4bfbe7f4408fdb8dc1f31af3da76",
+      "category": "moe-cache",
+      "summary": "Enable GGML_CUDA_INTERNAL_CACHE_OPS on HIP wave32 and add opt-in --upstream-moe-cache"
+    },
+    {
+      "path": "patches/steals/0006-hip-after-lookup-prefetch-early-ballot.patch",
+      "source_sha": "a2240a4fe4da7202da32bb13ce7bb8fb2a960f78",
+      "sha256": "86b1f66753c7b837a2e539bbb71ee4f5722e74cf417ef8318c0c6f4a74bc4415",
+      "category": "moe-cache",
+      "summary": "Port after_lookup MoE prefetch overlap and cache_fill early ballot for HIP"
+    },
+    {
+      "path": "patches/steals/0007-common-env-negation-guard.patch",
+      "source_sha": "20b70af202ed3d7826141496d562a7c1fe9d0dd9",
+      "sha256": "e49b5d01a3d2f05c7a5642499219ae46e12f30ca20df1c65dd381440e3ce9c29",
+      "category": "prefill-and-tuning",
+      "summary": "Guard get_value_from_env neg_env check when env name lacks LLAMA_ARG_ prefix"
+    },
+    {
+      "path": "patches/steals/0008-hip-selective-mxfp4-prefill-streaming-lookahead.patch",
+      "source_sha": "895bc41a1aab7247094726957f906542c7279ef5",
+      "sha256": "854d58b7b5c80a94d98c3fc923dd2279562988045db05a3321e1fc7a7137f56c",
+      "category": "prefill-and-tuning",
+      "summary": "Port selective MXFP4 prefill streaming and lookahead prestaging for HIP"
+    },
+    {
+      "path": "patches/steals/0009-hip-split-join-cache-fill-sync.patch",
+      "source_sha": "60105a47f9ab254d28bfdfbb996926ad4f3ed72d",
+      "sha256": "4dd37479965acf3516e2d12f731ef90142a42b1009157d371b858ca5c8a147fc",
+      "category": "prefill-and-tuning",
+      "summary": "Port per-bank split-join cache_fill sync for upstream MoE cache"
+    },
+    {
+      "path": "patches/steals/0010-hip-max-in-graph32-stats-nt-fill-broadening.patch",
+      "source_sha": "ef7a2a7f8cc560b99e4b9226590b6cc00c9acd66",
+      "sha256": "40e1f697559e61187f19259efe5549d0f0ee7f0aac5299e1de88d38b2b275d87",
+      "category": "prefill-and-tuning",
+      "summary": "Port max-in-graph=32, JSON stats, NT fill, verify bucketing, and between_passes broadening"
+    }
+  ]
+}

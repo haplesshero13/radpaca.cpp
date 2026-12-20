@@ -1,0 +1,14 @@
+f29393237380ea9805246f52e58e6e3f08bcc76f9ee4fa28e08111d7f5cd086a  patches/bringup/0001-nemochonk-nano-flash-support.patch
+d5c7c8267225073379035e993c072b3c1d2949186d804b80c265de1958237564  patches/bringup/0002-muse-glimmer-15-vision-video.patch
+3d5580d6eed94521977e5a19ee9a41fac323894e7adda217e22f8764e959a9ae  patches/bringup/0003-upcast-bf16-1d-and-combined-mtp.patch
+29c7469bbc94dc393827f112a8e0206c4209eeedd132d053bf1aa8471c424ba9  patches/bringup/0004-nemochonk-draft-only-mtp-detect.patch
+078460ba9449ed4d08e25ee220cf65a9c8f963016ea75590c794d3aeeb7cf3b4  patches/steals/0001-hip-lightning-indexer-float2-staging.patch
+e8d1a6e68ac816459251861ac974f4d018d647134f8b76ecdf5af513e2cd8cfe  patches/steals/0002-hip-fused-gated-delta-product-compact-rollback.patch
+37e6b3df7ee317d346d76a089c3bf282acf2e81b7a8a17cd755877a58c6f637e  patches/steals/0003-hip-token-only-gpu-argmax.patch
+1d2cb4319da5638c5a64f6f2baef5b9c7ee95e79ed675616c5db1f6c9661933e  patches/steals/0004-nemochonk-draft-output-vocab-map.patch
+47a68f02301e133793b974e287f8e5e30a9b4bfbe7f4408fdb8dc1f31af3da76  patches/steals/0005-hip-wave32-internal-cache-ops-optin.patch
+86b1f66753c7b837a2e539bbb71ee4f5722e74cf417ef8318c0c6f4a74bc4415  patches/steals/0006-hip-after-lookup-prefetch-early-ballot.patch
+e49b5d01a3d2f05c7a5642499219ae46e12f30ca20df1c65dd381440e3ce9c29  patches/steals/0007-common-env-negation-guard.patch
+854d58b7b5c80a94d98c3fc923dd2279562988045db05a3321e1fc7a7137f56c  patches/steals/0008-hip-selective-mxfp4-prefill-streaming-lookahead.patch
+4dd37479965acf3516e2d12f731ef90142a42b1009157d371b858ca5c8a147fc  patches/steals/0009-hip-split-join-cache-fill-sync.patch
+40e1f697559e61187f19259efe5549d0f0ee7f0aac5299e1de88d38b2b275d87  patches/steals/0010-hip-max-in-graph32-stats-nt-fill-broadening.patch

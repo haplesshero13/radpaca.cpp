@@ -1,0 +1,433 @@
+From 8ebdda6a1d87f70850d551c87635a14f0653c205 Mon Sep 17 00:00:00 2001
+From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:13:36 +0000
+Subject: [PATCH] feat(hip): enable GGML_CUDA_INTERNAL_CACHE_OPS on wave32 and
+ opt-in --upstream-moe-cache
+
+---
+ common/arg.cpp                      | 45 +++++++++++++++--
+ common/common.h                     |  2 +
+ ggml/src/ggml-cuda/ggml-cuda.cu     |  2 +-
+ ggml/src/ggml-cuda/internal-ops.cu  | 77 ++++++++++++++++++++++-------
+ ggml/src/ggml-cuda/internal-ops.cuh |  2 +-
+ ggml/src/ggml-cuda/vendors/hip.h    |  6 +++
+ src/llama-expert-tier.cpp           | 15 +++++-
+ src/llama-model-loader.cpp          |  5 +-
+ src/llama-model-loader.h            |  3 ++
+ 9 files changed, 128 insertions(+), 29 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index e757cb868065ffc1d6800d69675ca3589376ea90..4f7cf7e67cc93df61eaaf989c8a2925b854b2995 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -785,6 +785,8 @@ static void common_params_apply_system_config(common_params & params, llama_exam
+     }
+ }
+ 
++static void common_params_moe_cache_total(int mib);
++
+ static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
+     common_params & params = ctx_arg.params;
+ 
+@@ -903,6 +905,31 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
+     // parse all CLI args now, so that -hf is available below for remote preset resolution
+     parse_cli_args();
+ 
++    // Resolve --moe-cache-mib after both env vars and CLI args are parsed, so parse order relative to
++    // --upstream-moe-cache / LLAMA_UPSTREAM_MOE_CACHE=1 never matters.
++    if (params.upstream_moe_cache) {
++        common_set_env("LLAMA_UPSTREAM_MOE_CACHE", "1");
++        common_set_env("MOE_EXPERT_CACHE_MIB", "0");
++        common_set_env("MOE_EXPERT_CACHE_MIB_TOTAL", "0");
++        params.host_experts_mode = LLAMA_HOST_EXPERTS_MODE_PINNED;
++        if (params.moe_cache_mib >= 0) {
++            params.moe_cache_size = (size_t) params.moe_cache_mib * 1024ull * 1024ull;
++            fprintf(stderr, "info: --upstream-moe-cache: using upstream llama_moe_cache (%d MiB total); "
++                            "rdna-boosts moe-expert-cache arena disabled (MOE_EXPERT_CACHE_MIB=0, "
++                            "MOE_EXPERT_CACHE_MIB_TOTAL=0).\n", params.moe_cache_mib);
++        } else {
++            fprintf(stderr, "info: --upstream-moe-cache: rdna-boosts moe-expert-cache arena disabled "
++                            "(MOE_EXPERT_CACHE_MIB=0, MOE_EXPERT_CACHE_MIB_TOTAL=0).\n");
++        }
++    } else {
++        if (getenv("LLAMA_UPSTREAM_MOE_CACHE") != nullptr) {
++            common_set_env("LLAMA_UPSTREAM_MOE_CACHE", "0");
++        }
++        if (params.moe_cache_mib >= 0) {
++            common_params_moe_cache_total(params.moe_cache_mib);
++        }
++    }
++
+     postprocess_cpu_params(params.cpuparams,       nullptr);
+     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+ 
+@@ -3135,17 +3162,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
+         }
+     ).set_env("LLAMA_ARG_N_CPU_MOE"));
++    add_opt(common_arg(
++        {"--upstream-moe-cache"},
++        {"--no-upstream-moe-cache"},
++        "opt-in: use upstream llama_moe_cache (internal GPU lookup/fill ops) instead of rdna-boosts\n"
++        "moe-expert-cache.cu, disabling MOE_EXPERT_CACHE_MIB / MOE_EXPERT_CACHE_MIB_TOTAL and keeping host experts\n"
++        "pinned in ROCm_Host (default: false; env: LLAMA_UPSTREAM_MOE_CACHE)",
++        [](common_params & params, bool value) {
++            params.upstream_moe_cache = value;
++        }
++    ).set_env("LLAMA_UPSTREAM_MOE_CACHE"));
+     add_opt(common_arg(
+         {"--moe-cache-mib"}, "N",
+         "GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold\n"
+         "them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).\n"
+-        "This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is\n"
+-        "not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device",
+-        [](common_params & /*params*/, int value) {
++        "By default this sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); with\n"
++        "--upstream-moe-cache (LLAMA_UPSTREAM_MOE_CACHE=1) it sizes upstream's llama_moe_cache instead",
++        [](common_params & params, int value) {
+             if (value < 0) {
+                 throw std::invalid_argument("invalid value");
+             }
+-            common_params_moe_cache_total(value);
++            params.moe_cache_mib = value;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+     add_opt(common_arg(
+diff --git a/common/common.h b/common/common.h
+index d895d4a140e55c80345f4f98a7691554aefa016c..58a7d94dd4a21b97c7c12b72742499542b9a4a8e 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -748,6 +748,8 @@ struct common_params {
+     // option's deprecated alias.
+     int32_t kv_resident_cells = 0;
+ 
++    bool   upstream_moe_cache  = false; // opt-in: use upstream llama_moe_cache instead of rdna-boosts moe-expert-cache.cu
++    int    moe_cache_mib       = -1;    // raw --moe-cache-mib value resolved after parsing against upstream_moe_cache
+     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b430860c8b5ded36cf45b89f285e2dcea423317a..d9792ea816d7c2804312cb5ae7f9a928d817f1df 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -15442,7 +15442,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_TOP_K_MASK:
+             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+         case GGML_OP_CUSTOM:
+-            return ggml_cuda_internal_op_supported(op);
++            return ggml_cuda_internal_op_supported(dev_ctx->device, op);
+         case GGML_OP_SLEEP:
+ #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+             return false;
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 62ac0ce14e6d622dbc5ea816027dbe1f172b2fa2..343c994d1f7c24eb315896eb15e24b4c791295fb 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -1,10 +1,12 @@
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
++#include "common-reduce.cuh"
+ #include "internal-ops.cuh"
+ #include "top-k-mask.cuh"
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdlib>
+ #include <thread>
+ 
+ #if defined(__x86_64__) || defined(_M_X64)
+@@ -59,9 +61,9 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
+ //   clock    I64 [n_layer + 2]: tokens seen by each layer, then the hits and the misses of all layers
+ //   decay    F32 [n_decay + n_class]: decay of the CRF after d tokens, then the least CRF of each class
+ //   carry    I32 [n_layer]: fraction of a miss that each layer carries to its next assign with a share, in 1/65536
+-// the kernels read host memory at its host address and use warps of 32 lanes
++// the kernels read host memory at its host address and use warps of 32 lanes (gated on warp_size == 32 at runtime)
+ // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
+-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#if !defined(GGML_USE_MUSA)
+ #define GGML_CUDA_INTERNAL_CACHE_OPS
+ 
+ #define CUDA_CACHE_BLOCK_SIZE 256
+@@ -72,6 +74,29 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
+ 
+ static_assert(CUDA_CACHE_FILL_STREAMS + 2 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
+ 
++static bool cache_device_supported(const int device) {
++    const auto & info = ggml_cuda_info();
++    return device >= 0 && device < info.device_count && info.devices[device].warp_size == 32;
++}
++
++static int cache_fill_blocks() {
++    static const int blocks = []() {
++        const char * env = std::getenv("LLAMA_CACHE_FILL_BLOCKS");
++        if (env == nullptr || *env == '\0') {
++            return CUDA_CACHE_FILL_BLOCKS;
++        }
++        char * end = nullptr;
++        const long v = std::strtol(env, &end, 10);
++        if (end == env || *end != '\0') {
++            return CUDA_CACHE_FILL_BLOCKS;
++        }
++        const int clamped = (int) std::clamp<long>(v, 1, 16);
++        GGML_LOG_INFO("ggml_cuda: LLAMA_CACHE_FILL_BLOCKS=%d (effective)\n", clamped);
++        return clamped;
++    }();
++    return blocks;
++}
++
+ struct cache_state {
+     int32_t     * map;      // [n_expert, n_layer], NULL for book
+     int32_t     * key_of;   // [n_slots]
+@@ -204,22 +229,22 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
+             }
+         }
+     }
+-    const unsigned int m = __ballot_sync(0xffffffff, empty);
++    const ggml_cuda_thread_mask_t m = ggml_cuda_ballot(empty);
+     if (m != 0) {
+-        return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
++        return ggml_cuda_shfl(s, __ffsll((long long) m) - 1, WARP_SIZE);
+     }
+     // the max score, the lower class on ties
+     int src = lane;
+ #pragma unroll
+     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+-        const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
+-        const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
++        const int64_t score_o = ggml_cuda_shfl_xor(score, offset, WARP_SIZE);
++        const int     src_o   = ggml_cuda_shfl_xor(src,   offset, WARP_SIZE);
+         if (score_o > score || (score_o == score && src_o < src)) {
+             score = score_o;
+             src   = src_o;
+         }
+     }
+-    s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
++    s = ggml_cuda_shfl(s, src, WARP_SIZE);
+     return score < 0 ? -1 : s;
+ }
+ 
+@@ -245,10 +270,12 @@ static __global__ void cache_assign(
+ 
+     int32_t * map = st.map + (int64_t) il*st.n_expert;
+ 
++#ifndef GGML_USE_HIP
+     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
+     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
+         asm volatile("prefetch.global.L1 [%0];" :: "l"(st.key_of + i));
+     }
++#endif
+ 
+     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
+         s_slot[e]  = -2;
+@@ -389,7 +416,7 @@ static __global__ void cache_assign(
+                 st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 0] = e;
+                 st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 1] = v;
+             }
+-            __syncwarp();
++            ggml_cuda_syncwarp();
+         }
+     }
+     __syncthreads();
+@@ -551,7 +578,10 @@ static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
+     return (const char *) (intptr_t) addr;
+ }
+ 
+-// true if the device reads and writes the host memory at its host address
++// true if the device reads and writes the host memory at its host address.
++// On HIP/ROCm discrete GPUs with UVA, hipHostMalloc (ROCm_Host) and mapped hipHostRegister buffers report
++// attr.type == hipMemoryTypeHost and attr.devicePointer == ptr; kernels dereference host directly, so
++// requiring devicePointer == ptr is necessary and exact.
+ static bool ggml_cuda_internal_host_mapped(const void * ptr) {
+     cudaPointerAttributes attr;
+     if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+@@ -562,6 +592,7 @@ static bool ggml_cuda_internal_host_mapped(const void * ptr) {
+ }
+ 
+ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
++    (void) cache_fill_blocks(); // initialize once during cache setup, before graph capture
+     const ggml_tensor * fills = op->src[0];
+     const ggml_tensor * rows  = op->src[1];
+     const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+@@ -628,7 +659,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
+     as.fills.push_back(dst);
+ 
+     // the result is the list, in place
+-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
++    const ggml_cuda_kernel_launch_params launch_params(dim3(cache_fill_blocks()), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+     ggml_cuda_kernel_launch(cache_fill, launch_params,
+         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+ }
+@@ -970,7 +1001,7 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
+     }
+     return false;
+ }
+-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#endif // !defined(GGML_USE_MUSA)
+ 
+ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+     if (event != nullptr) {
+@@ -1089,17 +1120,18 @@ struct ggml_cuda_internal_op {
+     const char * id;
+     bool (*supported)(const ggml_tensor * op);
+     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++    bool requires_warp32;
+ };
+ 
+ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+-    { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+-    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
++    { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy,        false },
++    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows,         false },
+ #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+-    { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
+-    { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
+-    { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+-    { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
+-    { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
++    { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign, true  },
++    { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book,   true  },
++    { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill,   true  },
++    { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call,    true  },
++    { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add,     true  },
+ #endif
+ };
+ 
+@@ -1116,8 +1148,15 @@ static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tenso
+     return nullptr;
+ }
+ 
+-bool ggml_cuda_internal_op_supported(const ggml_tensor * op) {
++bool ggml_cuda_internal_op_supported(int device, const ggml_tensor * op) {
+     const ggml_cuda_internal_op * iop = ggml_cuda_internal_op_find(op);
++#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
++    if (iop != nullptr && iop->requires_warp32 && !cache_device_supported(device)) {
++        return false;
++    }
++#else
++    GGML_UNUSED(device);
++#endif
+     return iop != nullptr && iop->supported(op);
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-ops.cuh
+index b706becbea51a0779c478687566e3a5bdc98bb2e..03f2a26a2c6d3a90f1d622abb71dd38bef26c2b8 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cuh
++++ b/ggml/src/ggml-cuda/internal-ops.cuh
+@@ -7,7 +7,7 @@
+ 
+ // internal ops (custom ops without a function, see ggml_custom_4d)
+ 
+-bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
++bool ggml_cuda_internal_op_supported(int device, const ggml_tensor * op);
+ 
+ // false if the node is not an internal op of this backend
+ bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
+index 9b50be83b6642a38442edf1b805411ee1c99f41d..5057d919db123f281f6f76a8f1e986509fd1d1b7 100644
+--- a/ggml/src/ggml-cuda/vendors/hip.h
++++ b/ggml/src/ggml-cuda/vendors/hip.h
+@@ -63,6 +63,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
+ #define cudaDeviceSynchronize hipDeviceSynchronize
+ #define cudaError_t hipError_t
+ #define cudaErrorMemoryAllocation hipErrorOutOfMemory
++#define cudaErrorNotReady hipErrorNotReady
+ #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
+ #define cudaErrorPeerAccessNotEnabled hipErrorPeerAccessNotEnabled
+ #define cudaEventCreateWithFlags hipEventCreateWithFlags
+@@ -161,6 +162,11 @@ hipError_t ggml_hip_mem_get_info(size_t * free, size_t * total);
+ #define cudaGraphExecUpdate hipGraphExecUpdate
+ #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+ #define cudaStreamBeginCapture hipStreamBeginCapture
++#define cudaStreamCaptureStatus hipStreamCaptureStatus
++#define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
++#define cudaStreamIsCapturing hipStreamIsCapturing
++#define cudaStreamQuery hipStreamQuery
++#define CUDART_CB
+ #define cudaGraph_t hipGraph_t
+ #define cudaStream_t hipStream_t
+ #define cudaSuccess hipSuccess
+diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
+index 75d6d2375ba498f2c935cb6cb37db816e5aa774f..8feef82516884230b266785d8f276a605965ad70 100644
+--- a/src/llama-expert-tier.cpp
++++ b/src/llama-expert-tier.cpp
+@@ -41,12 +41,19 @@
+ // Host-resident expert weights are always pinned (`ROCm_Host`): the GPU reads the host master in
+ // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
+ // `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
++bool llama_upstream_moe_cache_enabled() {
++    const char * e = getenv("LLAMA_UPSTREAM_MOE_CACHE");
++    return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0 &&
++           strcmp(e, "false") != 0 && strcmp(e, "off") != 0 &&
++           strcmp(e, "FALSE") != 0 && strcmp(e, "OFF") != 0;
++}
++
+ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, const char * func) {
+     if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP) {
+         LLAMA_LOG_WARN("%s: host_experts_mode=MMAP is unsupported (a pageable host master cannot be read "
+                        "by a no-XNACK GPU, issue #116); using pinned instead\n", func);
+     }
+-    if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL) {
++    if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL && !llama_upstream_moe_cache_enabled()) {
+         // issue #130: route through the device API (the pool is global in ggml-cuda, so any device serves;
+         // a backend without the callback is a no-op).
+         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+@@ -69,6 +76,9 @@ ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev
+     if (dev == nullptr) {
+         return nullptr;
+     }
++    if (llama_upstream_moe_cache_enabled()) {
++        return ggml_backend_dev_host_buffer_type(dev);
++    }
+     static const bool pin_master = getenv("LLAMA_HOST_MASTER_PINNED") != nullptr;
+     // wip/host-expert-tier: with a `-lme` plan the decision is per TENSOR.  A hole keeps the read-only model
+     // mapping (pageable, served through the bounded pool or the per-table bounce ring); everything else gets
+@@ -345,7 +355,8 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+     // escape hatch.
+     const char * tier_env = getenv("MOE_HOST_TIER");
+     const bool force_tensor = tier_env != nullptr && strcmp(tier_env, "tensor") == 0;
+-    const bool pinned_masters = force_tensor || host_experts_mode == LLAMA_HOST_EXPERTS_MODE_PINNED;
++    const bool pinned_masters = force_tensor || host_experts_mode == LLAMA_HOST_EXPERTS_MODE_PINNED ||
++                                llama_upstream_moe_cache_enabled();
+     if (!pinned_masters) {
+         for (const auto & c : cands) {
+             host_experts_holes.insert(c.name);
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 3ad8ac29b01d7df99d3ae5c4d3bf5875e1c974ab..0ec9cf5031335c5a2d35f4d3ba707115faf7d94a 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -696,7 +696,8 @@ llama_model_loader::llama_model_loader(
+     // Host-resident expert weights are pinned by default (`ROCm_Host`): the GPU reads the host master in
+     // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
+     // `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
+-    this->host_experts_mode = host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP ? LLAMA_HOST_EXPERTS_MODE_PINNED : host_experts_mode;
++    this->host_experts_mode = (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP || llama_upstream_moe_cache_enabled())
++                              ? LLAMA_HOST_EXPERTS_MODE_PINNED : host_experts_mode;
+     this->host_experts_limit_gib = host_experts_limit_gib;
+     llama_host_experts_mode_apply(host_experts_mode, __func__);
+     if (this->host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL && !this->use_mmap) {
+@@ -1896,7 +1897,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+             }
+         }
+ 
+-        if (!buft && host_experts_store_arena && op == GGML_OP_MUL_MAT_ID &&
++        if (!buft && host_experts_store_arena && !llama_upstream_moe_cache_enabled() && op == GGML_OP_MUL_MAT_ID &&
+                 tn.str().find("exps") != std::string::npos) {
+             // wip/apu-expert-gtt P3, ARENA mode: an expert table is a HOLE in the read-only model mapping.  The
+             // buffer type allocates nothing and pins nothing; `llama-model.cpp`'s `host_master_mapped` path puts
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 21f0265112d082527261ddb8eeef3b1f7daa7230..f8b29d47bb7b5d7edf9cf64d38794592b60567eb 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -26,6 +26,9 @@ size_t host_experts_available_bytes();
+ // route the requested `--host-experts` mode to the device API (issue #130); a no-op for the pinned/mmap modes.
+ // Defined with the expert tier (`src/llama-expert-tier.cpp`) and called from both sides of the seam.
+ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, const char * func);
++// True when LLAMA_UPSTREAM_MOE_CACHE is enabled: bypasses rdna-boosts's ROCm_HostMap / pool placement so
++// upstream llama_moe_cache receives pinned ROCm_Host expert masters accepted by ggml_cuda_internal_host_mapped().
++bool llama_upstream_moe_cache_enabled();
+ // `blk.12.ffn_gate_exps.weight` -> 12, or -1.  Declared here for the same reason as the two above: the GTT
+ // store's planner (`src/llama-expert-gtt.cpp`, patch-restructure T7) needs it and it is defined with the host
+ // expert tier.
+-- 
+2.53.0
+

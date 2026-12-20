@@ -1,0 +1,1487 @@
+From 895bc41a1aab7247094726957f906542c7279ef5 Mon Sep 17 00:00:00 2001
+From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:53:13 +0000
+Subject: [PATCH] perf(nemochonk): port selective MXFP4 prefill streaming and
+ lookahead prestaging for HIP
+
+---
+ ggml/include/ggml-cuda.h           |  26 +
+ ggml/src/ggml-backend.cpp          |  55 +-
+ ggml/src/ggml-cuda/internal-ops.cu | 194 +++++++
+ src/llama-context.cpp              | 109 ++--
+ src/llama-context.h                |   3 +-
+ src/llama-graph.cpp                |   5 +-
+ src/llama-moe-cache.cpp            | 810 +++++++++++++++++++++++++++++
+ src/llama-moe-cache.h              |   8 +
+ 8 files changed, 1177 insertions(+), 33 deletions(-)
+
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index fa67269d2828619a6d9ad179a9988cb4c99b388b..3280a7761f27ef9b2d1ede7d2d200c87d2d84f66 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -19,6 +19,32 @@ extern "C" {
+ #endif
+ #define GGML_CUDA_MAX_DEVICES       16
+ 
++// Optional split fences for a leased CUDA/HIP expert arena. Tags encode ordinal
++// and phase: positive starts a split (low 2 bits == 3 also ends it), negative
++// ends a split.
++typedef int  (*ggml_prefill_tag)(const struct ggml_tensor *, void *);
++typedef bool (*ggml_prefill_fence)(ggml_backend_t, int, void *);
++GGML_API void ggml_backend_sched_set_prefill(ggml_backend_sched_t sched,
++        ggml_prefill_tag tag, ggml_prefill_fence fence, void * user);
++
++struct ggml_cuda_prefill;
++GGML_BACKEND_API struct ggml_cuda_prefill * ggml_cuda_prefill_new(ggml_backend_t backend, bool bounce);
++GGML_BACKEND_API bool ggml_cuda_prefill_reset(struct ggml_cuda_prefill * p, bool bounce);
++GGML_BACKEND_API bool ggml_cuda_prefill_set_device(struct ggml_cuda_prefill * p);
++GGML_BACKEND_API bool ggml_cuda_prefill_begin(struct ggml_cuda_prefill * p, int bank);
++GGML_BACKEND_API bool ggml_cuda_prefill_copy(struct ggml_cuda_prefill * p, void * dst, const void * src,
++        size_t bytes, bool device, bool pinned);
++GGML_BACKEND_API bool ggml_cuda_prefill_flush(struct ggml_cuda_prefill * p);
++GGML_BACKEND_API bool ggml_cuda_prefill_ready_up(struct ggml_cuda_prefill * p, int bank);
++GGML_BACKEND_API bool ggml_cuda_prefill_wait_up(struct ggml_cuda_prefill * p, int bank);
++GGML_BACKEND_API bool ggml_cuda_prefill_ready(struct ggml_cuda_prefill * p, int bank);
++GGML_BACKEND_API bool ggml_cuda_prefill_wait(struct ggml_cuda_prefill * p, int bank);
++GGML_BACKEND_API bool ggml_cuda_prefill_release(struct ggml_cuda_prefill * p, int bank);
++GGML_BACKEND_API bool ggml_cuda_prefill_read_ids(struct ggml_cuda_prefill * p, const void * src,
++        size_t row_bytes, size_t src_pitch, size_t n_rows, int32_t * dst);
++GGML_BACKEND_API bool ggml_cuda_prefill_drain(struct ggml_cuda_prefill * p, int last_bank, bool full);
++GGML_BACKEND_API bool ggml_cuda_prefill_free(struct ggml_cuda_prefill * p);
++
+ // backend API
+ GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 39218c21734400c1c802b16e939612506b6a1a87..d6547bf86f38d3c92597dce2804cda8f1a9f4445 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -9,6 +9,7 @@
+ #endif
+ 
+ #include "ggml-backend.h"
++#include "ggml-cuda.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
+ #include "ggml-impl.h"
+@@ -1598,6 +1599,8 @@ struct ggml_backend_sched_split_input {
+ 
+ struct ggml_backend_sched_split {
+     int backend_id;
++    int prefill_begin;
++    int prefill_end;
+     int i_start;
+     int i_end;
+     struct ggml_backend_sched_split_input * inputs;
+@@ -1684,6 +1687,10 @@ struct ggml_backend_sched {
+ 
+     struct ggml_context * ctx;
+ 
++    ggml_prefill_tag prefill_tag;
++    ggml_prefill_fence prefill_fence;
++    void * prefill_user;
++
+     ggml_backend_sched_eval_callback callback_eval;
+     void * callback_eval_user_data;
+ 
+@@ -2476,6 +2483,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 break;
+             }
+         }
++        split->prefill_begin = split->prefill_end = 0;
+         split->i_start = 0;
+         split->n_inputs = 0;
+         int cur_backend_id = split->backend_id;
+@@ -2483,6 +2491,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         // Used to keep the gate/up/down (and the GLU between them) of ONE layer in one split - see the
+         // `need_new_split` suppression below.
+         int cur_moe_layer = -1;
++        bool split_has_nodes = false;
+         for (; i < graph->n_nodes; i++) {
+             struct ggml_tensor * node = graph->nodes[i];
+ 
+@@ -2496,7 +2505,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+             // check if we should start a new split based on the sources of the current node
+             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
+-            bool need_new_split = false;
++            // Keep prefill event boundaries outside backend execution (including graph replay).
++            const int tag = sched->prefill_tag ? sched->prefill_tag(node, sched->prefill_user) : 0;
++            const bool tag_beg = tag > 0;
++            const bool tag_end = tag < 0 || (tag > 0 && (tag & 3) == 3);
++            bool need_new_split = split_has_nodes && (tag_beg || split->prefill_end != 0);
+             // `split->n_inputs > 0`, NOT upstream's `split_has_nodes`: the host-expert staging below is
+             // only valid for a split that already has an input copy to reuse (see the issue-#129 note
+             // further down), and upstream's broader test starts a new split one node earlier, which
+@@ -2605,11 +2618,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 }
+                 split = &sched->splits[i_split];
+                 split->backend_id = node_backend_id;
++                split->prefill_begin = split->prefill_end = 0;
+                 split->i_start = i;
+                 split->n_inputs = 0;
+                 cur_backend_id = node_backend_id;
+                 cur_moe_layer = next_moe_layer;   // -1 unless this split starts at a routed op
+             }
++            if (tag_beg) {
++                split->prefill_begin = tag;
++            }
++            if (tag_end) {
++                split->prefill_end = tag > 0 ? -tag : tag;
++            }
++            split_has_nodes = true;
+ 
+             // find inputs that are not on the same backend
+             for (int j = 0; j < GGML_MAX_SRC; j++) {
+@@ -4862,6 +4883,11 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
+             }
+         }
+ 
++        if (split->prefill_begin && (!sched->prefill_fence ||
++                !sched->prefill_fence(split_backend, split->prefill_begin, sched->prefill_user))) {
++            return GGML_STATUS_FAILED;
++        }
++
+         // The pipeline's repointed inputs keep the ring address only until this split's compute is enqueued
+         // (`sched_pipe_unrepoint` documents why that is enough); `pipe_cur` is the buffer this split consumes.
+         if (!sched->callback_eval) {
+@@ -4911,6 +4937,11 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
+                 sched_pipe_unrepoint(sched, sched->pipe_cur);
+             }
+         }
++
++        if (split->prefill_end && (!sched->prefill_fence ||
++                !sched->prefill_fence(split_backend, split->prefill_end, sched->prefill_user))) {
++            return GGML_STATUS_FAILED;
++        }
+ #ifdef _WIN32
+         // Windows / hybrid-CPU: pause CPU workers immediately on a CPU -> non-CPU (GPU) split
+         // handoff (covering both the direct and callback_eval branches above) so spinning CPU
+@@ -5436,6 +5467,20 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+     ggml_backend_sched_split_graph(sched, graph);
+ 
++    if (sched->prefill_tag) {
++        // Measure with a disposable allocator. Measuring with the live one can
++        // free existing scratch, including the borrowed decode banks.
++        size_t sizes[GGML_SCHED_MAX_BACKENDS] = {};
++        ggml_gallocr_t probe = ggml_gallocr_new_n(sched->bufts, sched->n_backends);
++        ggml_gallocr_reserve_n_size(probe, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
++        ggml_gallocr_free(probe);
++        for (int i = 0; i < sched->n_backends; ++i) {
++            if (!ggml_backend_buft_is_host(sched->bufts[i]) && sizes[i] > ggml_gallocr_get_buffer_size(sched->galloc, i)) {
++                return false;
++            }
++        }
++    }
++
+     if (!ggml_backend_sched_alloc_splits(sched)) {
+         return false;
+     }
+@@ -5838,6 +5883,14 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+     }
+ }
+ 
++void ggml_backend_sched_set_prefill(ggml_backend_sched_t sched,
++        ggml_prefill_tag tag, ggml_prefill_fence fence, void * user) {
++    GGML_ASSERT(sched);
++    sched->prefill_tag = tag;
++    sched->prefill_fence = fence;
++    sched->prefill_user = user;
++}
++
+ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
+     GGML_ASSERT(sched);
+     sched->callback_eval = callback;
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 948966fe46990be87d342311b829f160b96b0261..f81f90c4a56c3c5cc0392a2c4e57cdd12605e102 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -15,6 +15,200 @@
+ #include <intrin.h>
+ #endif
+ 
++#if !defined(GGML_USE_MUSA)
++#include "ggml-cuda.h"
++#include "ggml-backend-impl.h"
++
++// The compute stream owns a bank from wait through release. A single producer
++// submits transfers, including the two optional pinned host bounce buffers.
++struct ggml_cuda_prefill {
++    int device;
++    cudaStream_t compute;
++    cudaStream_t transfer = nullptr;
++    cudaEvent_t ready_up[2] = {};
++    cudaEvent_t ready[2] = {};
++    cudaEvent_t free_bank[2] = {};
++    cudaEvent_t copied[2] = {};
++    cudaEvent_t ids_ev = nullptr;
++    void * host[2] = {};
++    void * ids_host = nullptr;
++    size_t ids_cap = 0;
++    int next = 0;
++};
++
++static constexpr size_t prefill_chunk = 8*1024*1024;
++
++bool ggml_cuda_prefill_free(ggml_cuda_prefill * p) {
++    if (!p) {
++        return true;
++    }
++    CUDA_CHECK(cudaSetDevice(p->device));
++    // Never hand memory back to decode while a producer or reader can still run.
++    if (p->transfer) {
++        CUDA_CHECK(cudaStreamSynchronize(p->transfer));
++        CUDA_CHECK(cudaStreamDestroy(p->transfer));
++    }
++    CUDA_CHECK(cudaStreamSynchronize(p->compute));
++    for (int i = 0; i < 2; ++i) {
++        if (p->ready_up[i])  { CUDA_CHECK(cudaEventDestroy(p->ready_up[i])); }
++        if (p->ready[i])     { CUDA_CHECK(cudaEventDestroy(p->ready[i])); }
++        if (p->free_bank[i]) { CUDA_CHECK(cudaEventDestroy(p->free_bank[i])); }
++        if (p->copied[i])    { CUDA_CHECK(cudaEventDestroy(p->copied[i])); }
++        if (p->host[i])      { CUDA_CHECK(cudaFreeHost(p->host[i])); }
++    }
++    if (p->ids_ev)   { CUDA_CHECK(cudaEventDestroy(p->ids_ev)); }
++    if (p->ids_host) { CUDA_CHECK(cudaFreeHost(p->ids_host)); }
++    delete p;
++    return true;
++}
++
++bool ggml_cuda_prefill_reset(ggml_cuda_prefill * p, bool bounce) {
++    if (!p || cudaSetDevice(p->device) != cudaSuccess) {
++        return false;
++    }
++    for (int i = 0; i < 2; ++i) {
++        if (cudaEventRecord(p->free_bank[i], p->compute) != cudaSuccess) {
++            return false;
++        }
++        if (bounce && !p->host[i]) {
++            if (cudaMallocHost(&p->host[i], prefill_chunk) != cudaSuccess ||
++                    cudaEventCreateWithFlags(&p->copied[i], cudaEventDisableTiming) != cudaSuccess ||
++                    cudaEventRecord(p->copied[i], p->transfer) != cudaSuccess) {
++                return false;
++            }
++        }
++    }
++    p->next = 0;
++    return true;
++}
++
++ggml_cuda_prefill * ggml_cuda_prefill_new(ggml_backend_t backend, bool bounce) {
++    auto & ctx = *static_cast<ggml_backend_cuda_context *>(backend->context);
++    ggml_cuda_set_device(ctx.device);
++    auto * p = new ggml_cuda_prefill{ctx.device, ctx.stream()};
++    bool ok = cudaStreamCreateWithFlags(&p->transfer, cudaStreamNonBlocking) == cudaSuccess &&
++              cudaEventCreateWithFlags(&p->ids_ev, cudaEventDisableTiming) == cudaSuccess;
++    for (int i = 0; ok && i < 2; ++i) {
++        ok = cudaEventCreateWithFlags(&p->ready_up[i], cudaEventDisableTiming) == cudaSuccess &&
++             cudaEventCreateWithFlags(&p->ready[i], cudaEventDisableTiming) == cudaSuccess &&
++             cudaEventCreateWithFlags(&p->free_bank[i], cudaEventDisableTiming) == cudaSuccess;
++    }
++    ok = ok && ggml_cuda_prefill_reset(p, bounce);
++    if (!ok) {
++        (void) cudaGetLastError();
++        ggml_cuda_prefill_free(p);
++        return nullptr;
++    }
++    return p;
++}
++
++bool ggml_cuda_prefill_set_device(ggml_cuda_prefill * p) {
++    return p && cudaSetDevice(p->device) == cudaSuccess;
++}
++
++bool ggml_cuda_prefill_begin(ggml_cuda_prefill * p, int bank) {
++    return ggml_cuda_prefill_set_device(p) &&
++           cudaStreamWaitEvent(p->transfer, p->free_bank[bank], 0) == cudaSuccess;
++}
++
++bool ggml_cuda_prefill_copy(ggml_cuda_prefill * p, void * dst, const void * src,
++        size_t bytes, bool device, bool pinned) {
++    if (!src) {
++        return cudaMemsetAsync(dst, 0, bytes, p->transfer) == cudaSuccess;
++    }
++    if (device || pinned) {
++        return cudaMemcpyAsync(dst, src, bytes, device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
++                p->transfer) == cudaSuccess;
++    }
++    // Pageable mappings are copied by a host worker, never a CUDA/HIP callback.
++    for (size_t off = 0; off < bytes; off += prefill_chunk) {
++        const int i = p->next;
++        const size_t n = std::min(prefill_chunk, bytes - off);
++        if (!p->host[i] || cudaEventSynchronize(p->copied[i]) != cudaSuccess) {
++            return false;
++        }
++        memcpy(p->host[i], (const char *) src + off, n);
++        if (cudaMemcpyAsync((char *) dst + off, p->host[i], n, cudaMemcpyHostToDevice, p->transfer) != cudaSuccess ||
++                cudaEventRecord(p->copied[i], p->transfer) != cudaSuccess) {
++            return false;
++        }
++        p->next ^= 1;
++    }
++    return true;
++}
++
++bool ggml_cuda_prefill_flush(ggml_cuda_prefill * p) {
++    if (!ggml_cuda_prefill_set_device(p) || !p->transfer) {
++        return false;
++    }
++    const cudaError_t err = cudaStreamQuery(p->transfer);
++    return err == cudaSuccess || err == cudaErrorNotReady;
++}
++
++bool ggml_cuda_prefill_ready_up(ggml_cuda_prefill * p, int bank) {
++    return cudaEventRecord(p->ready_up[bank], p->transfer) == cudaSuccess;
++}
++
++bool ggml_cuda_prefill_wait_up(ggml_cuda_prefill * p, int bank) {
++    return cudaSetDevice(p->device) == cudaSuccess &&
++           cudaStreamWaitEvent(p->compute, p->ready_up[bank], 0) == cudaSuccess;
++}
++
++bool ggml_cuda_prefill_ready(ggml_cuda_prefill * p, int bank) {
++    return cudaEventRecord(p->ready[bank], p->transfer) == cudaSuccess;
++}
++
++bool ggml_cuda_prefill_wait(ggml_cuda_prefill * p, int bank) {
++    return cudaSetDevice(p->device) == cudaSuccess &&
++           cudaStreamWaitEvent(p->compute, p->ready[bank], 0) == cudaSuccess;
++}
++
++bool ggml_cuda_prefill_release(ggml_cuda_prefill * p, int bank) {
++    return cudaSetDevice(p->device) == cudaSuccess &&
++           cudaEventRecord(p->free_bank[bank], p->compute) == cudaSuccess;
++}
++
++bool ggml_cuda_prefill_read_ids(ggml_cuda_prefill * p, const void * src,
++        size_t row_bytes, size_t src_pitch, size_t n_rows, int32_t * dst) {
++    const size_t total = row_bytes * n_rows;
++    if (!p || !src || !dst || total == 0 || cudaSetDevice(p->device) != cudaSuccess) {
++        return false;
++    }
++    if (total > p->ids_cap) {
++        if (p->ids_host) {
++            CUDA_CHECK(cudaFreeHost(p->ids_host));
++            p->ids_host = nullptr;
++            p->ids_cap = 0;
++        }
++        if (cudaMallocHost(&p->ids_host, total) != cudaSuccess) {
++            return false;
++        }
++        p->ids_cap = total;
++    }
++    const cudaError_t err = src_pitch == row_bytes
++        ? cudaMemcpyAsync(p->ids_host, src, total, cudaMemcpyDeviceToHost, p->compute)
++        : cudaMemcpy2DAsync(p->ids_host, row_bytes, src, src_pitch, row_bytes, n_rows, cudaMemcpyDeviceToHost, p->compute);
++    if (err != cudaSuccess ||
++            cudaEventRecord(p->ids_ev, p->compute) != cudaSuccess ||
++            cudaEventSynchronize(p->ids_ev) != cudaSuccess) {
++        return false;
++    }
++    memcpy(dst, p->ids_host, total);
++    return true;
++}
++
++bool ggml_cuda_prefill_drain(ggml_cuda_prefill * p, int last_bank, bool full) {
++    if (!p || cudaSetDevice(p->device) != cudaSuccess) {
++        return false;
++    }
++    if (!full && last_bank >= 0 && last_bank < 2) {
++        return cudaEventSynchronize(p->free_bank[last_bank]) == cudaSuccess;
++    }
++    return (!p->transfer || cudaStreamSynchronize(p->transfer) == cudaSuccess) &&
++           cudaStreamSynchronize(p->compute) == cudaSuccess;
++}
++#endif // !defined(GGML_USE_MUSA)
++
+ #define CUDA_SAXPY_BLOCK_SIZE 256
+ 
+ // dst = a*x + y
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 6cd397cfffa4d91135cdaf00315f10dfb5bcb505..4ab288bb19bb27513fabd23d81bf90f2e724baf0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1949,7 +1949,12 @@ void llama_context::sched_reserve() {
+     // only the main decoder uses the borrowed layers
+     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
+     if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && !cparams.training) {
+-        borrow_need = moe_cache_borrow_reserve(mctx.get());
++        const char * borrow = getenv("LLAMA_MOE_CACHE_BORROW");
++        if (borrow && strcmp(borrow, "0") == 0) {
++            LLAMA_LOG_INFO("%s: LLAMA_MOE_CACHE_BORROW=0 (disabled)\n", __func__);
++        } else {
++            borrow_need = moe_cache_borrow_reserve(mctx.get());
++        }
+     }
+ 
+     // reserve worst-case graph
+@@ -3216,7 +3221,7 @@ bool llama_context::set_adapter_cvec(
+     // one), so 512 MiB is comfortably below anything worth reclaiming.
+     static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
+ 
+-llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, int lane) {
++llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, int lane, llama_moe_cache ** prefill_lease) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+         ret = GGML_STATUS_FAILED;
+@@ -3516,6 +3521,15 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+ 
+     // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
+     llm_graph_result * & act = (lane == 0) ? gf_res_prev_active : gf_res_prev_active_lane;
++    if (prefill_lease && lane == 0 && !alt && moe_cache && gtype == LLM_GRAPH_TYPE_DEFAULT &&
++            model.arch == LLM_ARCH_NEMOCHONK &&
++            moe_cache->begin_prefill(lane_sched(0), ubatch.n_tokens,
++                !cparams.training && !cparams.cb_eval && !cparams.pipeline_parallel && loras->empty() &&
++                !cparams.moe_random_routing && ubatch.n_seqs_unq == 1 &&
++                (n_outputs <= 1 || cparams.embeddings_nextn))) {
++        *prefill_lease = moe_cache.get();
++        act = nullptr;
++    }
+     // Under pipeline parallelism (-sm layer, n_copies = 4), reusing the previous graph keeps
+     // sched->cur_copy pinned to one slot and forces the full ggml_backend_sched_synchronize()
+     // below, serializing all pipeline stages.  Because kv-cache bucketing keeps n_kv constant
+@@ -3563,6 +3577,22 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+             gf = nullptr;
+         }
+ 
++        if (prefill_lease && *prefill_lease && (!gf || !(*prefill_lease)->prepare_prefill(gf) ||
++                !ggml_backend_sched_alloc_graph(lane_sched(lane), gf))) {
++            // No compute has run yet. Rebuild from the same inputs with normal copies.
++            (*prefill_lease)->end_prefill();
++            *prefill_lease = nullptr;
++            res->reset();
++            ggml_backend_sched_reset(lane_sched(lane));
++            ggml_backend_sched_set_eval_callback(lane_sched(lane), cparams.cb_eval, cparams.cb_eval_user_data);
++            try {
++                gf = model.build_graph(gparams);
++            } catch (const std::exception & err) {
++                LLAMA_LOG_ERROR("%s: failed to build fallback graph: %s\n", __func__, err.what());
++                gf = nullptr;
++            }
++        }
++
+         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+ 
+         if (!gf) {
+@@ -3571,36 +3601,38 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+             return nullptr;
+         }
+ 
+-        // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
+-        // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
+-        // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
+-        // instead, so it needs neither narrow-2 nor the plain bypass for its alt scheduler (issue #560).
+-        const bool is_draft = cparams.ctx_other != nullptr && !sched_child;
+-        if (is_draft) {
+-            for (const auto & d : model.devices) {
+-                ggml_backend_dev_slab_compute_narrow2(d.dev, true);
+-                // the second scheduler's small buffer is never served by the slab (narrow-2 holds one view)
+-                ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use);
++        if (!(prefill_lease && *prefill_lease)) {
++            // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
++            // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
++            // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
++            // instead, so it needs neither narrow-2 nor the plain bypass for its alt scheduler (issue #560).
++            const bool is_draft = cparams.ctx_other != nullptr && !sched_child;
++            if (is_draft) {
++                for (const auto & d : model.devices) {
++                    ggml_backend_dev_slab_compute_narrow2(d.dev, true);
++                    // the second scheduler's small buffer is never served by the slab (narrow-2 holds one view)
++                    ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use);
++                }
+             }
+-        }
+-        const bool alloc_ok = ggml_backend_sched_alloc_graph(lane_sched(lane), gf);
+-        if (is_draft) {
+-            for (const auto & d : model.devices) {
+-                ggml_backend_dev_slab_compute_narrow2(d.dev, false);
+-                ggml_backend_dev_slab_compute_plain(d.dev, false);
++            const bool alloc_ok = ggml_backend_sched_alloc_graph(lane_sched(lane), gf);
++            if (is_draft) {
++                for (const auto & d : model.devices) {
++                    ggml_backend_dev_slab_compute_narrow2(d.dev, false);
++                    ggml_backend_dev_slab_compute_plain(d.dev, false);
++                }
+             }
+-        }
+-        if (!alloc_ok) {
+-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+-            // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
+-            if (moe_cache) {
+-                moe_cache->borrow_invalidate();
++            if (!alloc_ok) {
++                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
++                // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
++                if (moe_cache) {
++                    moe_cache->borrow_invalidate();
++                }
++                ret = GGML_STATUS_ALLOC_FAILED;
++                return nullptr;
+             }
+-            ret = GGML_STATUS_ALLOC_FAILED;
+-            return nullptr;
+         }
+ 
+-        act = res;
++        act = (prefill_lease && *prefill_lease) ? nullptr : res;
+     }
+ 
+     // set the input data for the input tensors
+@@ -3626,14 +3658,33 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+ }
+ 
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++    // One scheduler invocation owns both leased prefill banks. Never reuse a graph
++    // across lease generations, including on a failed allocation or aborted compute.
++    struct prefill_guard {
++        llama_moe_cache * cache = nullptr;
++        bool finish() {
++            auto * active = cache;
++            cache = nullptr;
++            return !active || active->end_prefill();
++        }
++        ~prefill_guard() { finish(); }
++    } lease;
++
+     // halo-hybrid: the single-lane path. The two-lane pair path prepares its two consecutive ubatches on the two
+     // lanes (prepare_ubatch) and computes them together with graph_compute_pair.
+-    auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0);
++    auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0, &lease.cache);
+     if (!res) {
+         return nullptr;
+     }
+ 
+-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    if (lease.cache && !lease.cache->stage_layer(0)) {
++        ret = GGML_STATUS_FAILED;
++        return nullptr;
++    }
++    auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    if (!lease.finish() && status == GGML_STATUS_SUCCESS) {
++        status = GGML_STATUS_FAILED;
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 5352ad7fa47f2a7c263e9589477916f31ddf31d8..0545f6bbb203f4ab7533e09b59f2979acd928366 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -181,7 +181,8 @@ struct llama_context {
+                     llm_graph_type   gtype,
+             llama_memory_context_i * mctx,
+                        ggml_status & ret,
+-                               int   lane);
++                               int   lane,
++                  llama_moe_cache ** prefill_lease = nullptr);
+ 
+     int encode(const llama_batch_ext & batch_inp);
+     int decode(const llama_batch_ext & batch_inp);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 1d99a994d1fd6861aa44696e881feea31d2aad96..c684117cb2b6f0bfa94c809667ddb5f7d5d9b644 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2101,9 +2101,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+     ggml_tensor * x_s = get_input_scale(w);
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+-    // the experts in the MoE cache are selected by their slots
++    // Only substitute the weight. Hadamard, precision, IDs and scales use the original model.
++    ggml_tensor * staged = slots == nullptr && moe_cache ? moe_cache->prefill_weight(*this, w, il) : nullptr;
+     ggml_tensor * res = slots == nullptr ?
+-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
++        ggml_mul_mat_id_ext(ctx0, staged ? staged : w, cur_mm, ids, w_s, x_s) :
+         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
+             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
+             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index b2ddc12a2c7067d0ca702be293009166905e6033..57a1d626c7af339e32a817e6fd845be189cd8891 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -8,6 +8,10 @@
+ #include "llama-model.h"
+ 
+ #include "ggml-cpp.h"
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++#include "ggml-cuda.h"
++#include <future>
++#endif
+ #include "ggml-cpu.h"
+ 
+ #include <algorithm>
+@@ -115,6 +119,28 @@ struct moe_cache_lru {
+         n_filled = 0;
+     }
+ 
++    // Detach overwritten slots from their old classes. Empty slots must precede
++    // hot entries in class zero for both victim implementations.
++    void invalidate_range(int32_t first, int32_t limit) {
++        for (int32_t s = limit - 1; s >= first; --s) {
++            const int32_t key = key_of[s];
++            if (key < 0) {
++                continue;
++            }
++            slot_map[key_layer(key)][key_expert(key)] = empty;
++            key_of[s] = -1;
++            --n_filled;
++            const int c = list_of[s];
++            if (prev[s] >= 0) { next[prev[s]] = next[s]; } else { head[c] = next[s]; }
++            if (next[s] >= 0) { prev[next[s]] = prev[s]; } else { tail[c] = prev[s]; }
++            list_of[s] = 0;
++            next[s] = head[0];
++            prev[s] = -1;
++            if (head[0] >= 0) { prev[head[0]] = s; } else { tail[0] = s; }
++            head[0] = s;
++        }
++    }
++
+     // move slot s to the most recently used end of list c
+     void move(int32_t s, int c) {
+         const int from = list_of[s];
+@@ -1084,6 +1110,129 @@ struct llama_moe_cache::impl {
+         llama_moe_cache_scales scales;
+     };
+ 
++    static bool enabled(const char * name) {
++        const char * env = getenv(name);
++        return env && strcmp(env, "1") == 0;
++    }
++
++    static bool enabled_default_true(const char * name) {
++        const char * env = getenv(name);
++        return !env || *env == '\0' || strcmp(env, "0") != 0;
++    }
++
++    struct prefill_stats {
++        size_t batches = 0, staged = 0, h2d = 0, d2d = 0, reused = 0, misses = 0, leased = 0, fallback = 0;
++        size_t selected = 0, skipped = 0, prestaged = 0, prestage_hits = 0;
++        double ids_ms = 0, stage_ms = 0, drain_ms = 0;
++        bool selective = false, lookahead = false;
++    } bulk;
++    const bool stream_prefill   = enabled_default_true("LLAMA_MOE_PREFILL_STREAM");
++    const bool stream_selective = stream_prefill && enabled_default_true("LLAMA_MOE_PREFILL_STREAM_SELECTIVE");
++    const bool stream_lookahead = stream_selective && enabled_default_true("LLAMA_MOE_PREFILL_STREAM_LOOKAHEAD");
++    const bool trace_prefill    = enabled("LLAMA_MOE_PREFILL_TRACE");
++    bool prefill_logged = false;
++    std::vector<uint32_t> prefill_hits;
++
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++    struct prefill_plan {
++        struct route {
++            int32_t il;
++            ggml_tensor * weights[2] = {};
++            ggml_tensor * ids = nullptr;
++            ggml_tensor * router_end = nullptr;
++            bool pinned[2] = {};
++        };
++        ggml_backend_sched_t sched = nullptr;
++        ggml_cuda_prefill * cuda = nullptr;
++        group * pool = nullptr;
++        int32_t head = 0;
++        int32_t stride = 0;
++        size_t pair_bytes = 0;
++        uint32_t ubatch_tokens = 0;
++        bool bounce = false;
++        bool selective = false;
++        bool lookahead = false;
++        std::vector<route> routes;
++        std::unordered_map<const ggml_tensor *, int> tags;
++        std::unordered_map<const ggml_tensor *, int> node_tags;
++        std::vector<int32_t> ids_buf;
++        std::vector<uint8_t> prestaged[2];
++        int64_t prestaged_ord[2] = { -1, -1 };
++        std::future<bool> producer;
++        size_t released = 0;
++        int phase = 0;
++        int32_t touched[2] = {};
++        bool guard_zeroed[2] = {};
++
++        static int tag(const ggml_tensor * node, void * user) {
++            auto & p = *static_cast<llama_moe_cache *>(user)->pimpl->plan;
++            if (node->op == GGML_OP_MUL_MAT_ID) {
++                const auto it = p.tags.find(node->src[0]);
++                return it == p.tags.end() ? 0 : it->second;
++            }
++            if (p.selective) {
++                const auto it = p.node_tags.find(node);
++                return it == p.node_tags.end() ? 0 : it->second;
++            }
++            return 0;
++        }
++
++        bool join() {
++            return !producer.valid() || producer.get();
++        }
++
++        static bool fence(ggml_backend_t backend, int tag, void * user) {
++            auto & cache = *static_cast<llama_moe_cache *>(user);
++            auto & p = *cache.pimpl->plan;
++            const int mag = std::abs(tag);
++            const size_t j = size_t(mag >> 2) - 1;
++            const int kind = mag & 3;
++            const int bank = int(j & 1);
++            if (backend != cache.pimpl->devices[0].backend || j != p.released) {
++                return false;
++            }
++            if (tag < 0 && kind == 2) {
++                if (!p.selective || p.phase != 0) {
++                    return false;
++                }
++                p.phase = 1;
++                return cache.stage_layer(j);
++            }
++            if (tag > 0 && kind == 1) {
++                if (p.phase != (p.selective ? 1 : 0) || !p.join() || !ggml_cuda_prefill_wait_up(p.cuda, bank)) {
++                    return false;
++                }
++                p.phase = 2;
++                if (j + 1 == p.routes.size()) {
++                    return true;
++                }
++                if (p.selective) {
++                    return !p.lookahead || cache.prestage_layer(j + 1);
++                }
++                return cache.stage_layer(j + 1);
++            }
++            if (tag > 0 && kind == 3) {
++                if (p.phase != 2 || !ggml_cuda_prefill_wait(p.cuda, bank)) {
++                    return false;
++                }
++                p.phase = 3;
++                return true;
++            }
++            if (tag < 0 && kind == 3) {
++                if (p.phase != 3 || !ggml_cuda_prefill_release(p.cuda, bank)) {
++                    return false;
++                }
++                ++p.released;
++                p.phase = 0;
++                return true;
++            }
++            return false;
++        }
++    };
++    ggml_cuda_prefill * cuda_prefill = nullptr;
++    std::unique_ptr<prefill_plan> plan;
++#endif
++
+     struct stats {
+         size_t hits   = 0;
+         size_t misses = 0;
+@@ -1709,6 +1858,12 @@ struct llama_moe_cache::impl {
+     }
+ 
+     ~impl() {
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++        if (cuda_prefill) {
++            ggml_cuda_prefill_free(cuda_prefill);
++            cuda_prefill = nullptr;
++        }
++#endif
+         // the device is done after the downloads, also with the calls of serve()
+         for (group & g : groups) {
+             download(g);
+@@ -2869,6 +3024,13 @@ struct llama_moe_cache::impl {
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+         }
++        if (bulk.batches > 0) {
++            LLAMA_LOG_INFO("llama_moe_cache: prefill stream: batches = %zu, mode = %s, layers = %zu, selected = %zu, skipped = %zu, "
++                "prestaged = %zu (hits = %zu), h2d = %.2f MiB, d2d = %.2f MiB, leased = %.1f MiB, fallbacks = %zu\n",
++                bulk.batches, bulk.selective ? (bulk.lookahead ? "selective+lookahead" : "selective") : "dense",
++                bulk.staged, bulk.selected, bulk.skipped, bulk.prestaged, bulk.prestage_hits,
++                bulk.h2d/1048576.0, bulk.d2d/1048576.0, bulk.leased/1048576.0, bulk.fallback);
++        }
+         if (reader) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+         }
+@@ -2924,11 +3086,636 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
+     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
+ }
+ 
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++// One extra pair per bank is an MMQ guard. The pool's own sentinel is never leased.
++static int32_t prefill_head(int32_t slots, int32_t experts, size_t pair_bytes) {
++    const int64_t head = int64_t(slots) - 2*(int64_t(experts) + 1);
++    return head > 0 && size_t(head)*pair_bytes >= (size_t(1) << 30) ? int32_t(head) : -1;
++}
++
++static bool prefill_is_view_op(enum ggml_op op) {
++    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
++}
++#endif
++
++bool llama_moe_cache::begin_prefill(ggml_backend_sched_t sched, uint32_t tokens, bool eligible) {
++    auto & c = *pimpl;
++    if (!c.stream_prefill) {
++        return false;
++    }
++    const char * env = getenv("LLAMA_MOE_PREFILL_STREAM_MIN_TOKENS");
++    char * end = nullptr;
++    const long threshold = env ? std::strtol(env, &end, 10) : 128;
++    // Keep all cache-lookup widths and the 65-row verifier on their normal path.
++    if (tokens <= 65 || tokens < ((env && (*end || threshold <= 0)) ? 128 : threshold)) {
++        return false;
++    }
++    ++c.bulk.fallback;
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++    GGML_ASSERT(!c.plan);
++    if (!eligible || c.devices.size() != 1 || c.cpu_share != 0 || c.reader ||
++            ggml_backend_sched_get_n_copies(sched) != 1 || !ggml_backend_is_cuda(c.devices[0].backend)) {
++        return false;
++    }
++    auto p = std::make_unique<impl::prefill_plan>();
++    p->sched = sched;
++    for (int32_t il = 0; il < c.n_layer_main; ++il) {
++        const auto & l = c.layers[il];
++        if (l.ig < 0) {
++            continue;
++        }
++        auto & g = c.groups[l.ig];
++        if (l.phys_il != il || !g.host || l.experts.size() != 2 ||
++                l.experts[0]->type != GGML_TYPE_MXFP4 || l.experts[1]->type != GGML_TYPE_MXFP4 ||
++                l.experts[0]->ne[2] != l.experts[1]->ne[2] ||
++                !ggml_is_contiguous(l.experts[0]) || !ggml_is_contiguous(l.experts[1])) {
++            return false;
++        }
++        if (!c.is_borrowed(l.ig)) {
++            if (p->pool && p->pool != &g) {
++                return false;
++            }
++            p->pool = &g;
++        }
++        impl::prefill_plan::route route{il};
++        for (int ip = 0; ip < 2; ++ip) {
++            auto * w = l.experts[ip];
++            if (!w->data || !ggml_backend_buffer_is_host(w->buffer)) {
++                return false;
++            }
++            route.pinned[ip] = c.pins.has(w) || ggml_backend_buffer_get_type(w->buffer) == ggml_backend_cuda_host_buffer_type();
++            p->bounce |= !route.pinned[ip];
++        }
++        p->routes.push_back(route);
++    }
++    if (!p->pool || p->routes.size() < 2 || p->pool->banks.size() != 2) {
++        return false;
++    }
++    auto & pool = *p->pool;
++    for (const auto & r : p->routes) {
++        if (!llama_moe_cache_same_layout(pool.ref, c.layers[r.il].experts)) {
++            return false;
++        }
++    }
++    p->pair_bytes = pool.banks[0]->nb[2] + pool.banks[1]->nb[2];
++    p->stride = pool.lru.n_expert + 1;
++    p->head = prefill_head(pool.n_slots, pool.lru.n_expert, p->pair_bytes);
++    if (p->head < 0) {
++        return false;
++    }
++
++    ggml_backend_sched_synchronize(sched);
++    for (auto & g : c.groups) {
++        c.download(g);
++    }
++    p->selective = c.stream_selective;
++    p->lookahead = c.stream_lookahead;
++    p->ubatch_tokens = tokens;
++    const size_t hit_entries = c.layers.size() * size_t(pool.lru.n_expert);
++    if (c.prefill_hits.size() != hit_entries) {
++        c.prefill_hits.assign(hit_entries, 0);
++    }
++    if (!c.cuda_prefill) {
++        c.cuda_prefill = ggml_cuda_prefill_new(c.devices[0].backend, p->bounce);
++    } else if (!ggml_cuda_prefill_reset(c.cuda_prefill, p->bounce)) {
++        ggml_cuda_prefill_free(c.cuda_prefill);
++        c.cuda_prefill = ggml_cuda_prefill_new(c.devices[0].backend, p->bounce);
++    }
++    p->cuda = c.cuda_prefill;
++    if (!p->cuda) {
++        return false;
++    }
++    // Borrowed slots alias compute scratch. borrow_prepare will rebuild them on decode.
++    borrow_invalidate();
++    c.plan = std::move(p);
++    return true;
++#else
++    GGML_UNUSED(sched);
++    GGML_UNUSED(eligible);
++    return false;
++#endif
++}
++
++ggml_tensor * llama_moe_cache::prefill_weight(const llm_graph_context & g, ggml_tensor * w, int32_t il) const {
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++    if (pimpl->plan) {
++        auto & p = *pimpl->plan;
++        for (size_t j = 0; j < p.routes.size(); ++j) {
++            auto & r = p.routes[j];
++            if (r.il != il) {
++                continue;
++            }
++            for (int ip = 0; ip < 2; ++ip) {
++                if (pimpl->layers[il].experts[ip] != w) {
++                    continue;
++                }
++                auto * bank = p.pool->banks[ip];
++                const size_t off = (p.head + (j & 1)*p.stride)*bank->nb[2];
++                auto * view = ggml_view_3d(g.ctx0, bank, w->ne[0], w->ne[1], w->ne[2], w->nb[1], w->nb[2], off);
++                ggml_format_name(view, "prefill.%s", w->name);
++                r.weights[ip] = view;
++                p.tags.emplace(view, int(j + 1)*4 + (ip == 0 ? 1 : 3));
++                return view;
++            }
++        }
++    }
++#else
++    GGML_UNUSED(g);
++    GGML_UNUSED(w);
++    GGML_UNUSED(il);
++#endif
++    return nullptr;
++}
++
++bool llama_moe_cache::prepare_prefill(ggml_cgraph * graph) {
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++    auto & p = *pimpl->plan;
++    // Verify every fence node in topological order before allowing any bank to be written.
++    const size_t stride_tags = p.selective ? 3 : 2;
++    size_t count = 0;
++    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
++        auto * node = ggml_graph_node(graph, i);
++        const int tag = p.tag(node, this);
++        if (!tag) {
++            continue;
++        }
++        const int ord = int(count/stride_tags + 1);
++        const size_t step = count % stride_tags;
++        const int expected = p.selective
++            ? (step == 0 ? -(ord*4 + 2) : (step == 1 ? ord*4 + 1 : ord*4 + 3))
++            : (step == 0 ? ord*4 + 1 : ord*4 + 3);
++        if (tag != expected || prefill_is_view_op(node->op) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++                !ggml_backend_supports_op(pimpl->devices[0].backend, node)) {
++            return false;
++        }
++        ggml_backend_sched_set_tensor_backend(p.sched, node, pimpl->devices[0].backend);
++        ++count;
++    }
++    if (count != stride_tags*p.routes.size() || p.tags.size() != 2*p.routes.size() ||
++            (p.selective && p.node_tags.size() != p.routes.size())) {
++        return false;
++    }
++    if (p.selective) {
++        for (const auto & r : p.routes) {
++            if (!r.ids || r.ids->type != GGML_TYPE_I32 || r.ids->nb[0] != sizeof(int32_t) || !r.router_end) {
++                return false;
++            }
++        }
++    }
++    ggml_backend_sched_set_prefill(p.sched, p.tag, p.fence, this);
++    return true;
++#else
++    GGML_UNUSED(graph);
++    return false;
++#endif
++}
++
++bool llama_moe_cache::prestage_layer(size_t ordinal) {
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++    auto & c = *pimpl;
++    auto & p = *c.plan;
++    if (!p.selective || !p.lookahead || ordinal >= p.routes.size()) {
++        return true;
++    }
++    const auto & r = p.routes[ordinal];
++    const auto & l = c.layers[r.il];
++    const auto & pool = *p.pool;
++    const auto & lru = pool.lru;
++    const int n_expert = lru.n_expert;
++    const int bank = int(ordinal & 1);
++    if (n_expert <= 0) {
++        p.prestaged_ord[bank] = -1;
++        p.prestaged[bank].clear();
++        return true;
++    }
++
++    auto resident = [&](int e) {
++        if (&c.groups[l.ig] != &pool) {
++            return -1;
++        }
++        const int s = lru.slot_map[r.il][e];
++        return s >= 0 && s < p.head && lru.key_of[s] == lru.make_key(r.il, e) ? s : -1;
++    };
++
++    size_t k_override = 0;
++    bool has_override = false;
++    if (const char * env = getenv("LLAMA_MOE_PREFILL_LOOKAHEAD_K")) {
++        if (*env != '\0') {
++            char * end = nullptr;
++            const long val = std::strtol(env, &end, 10);
++            if (end != env && *end == '\0' && val >= 0) {
++                has_override = true;
++                k_override = std::min<size_t>(size_t(val), size_t(n_expert));
++            }
++        }
++    }
++    if (has_override && k_override == 0) {
++        p.prestaged_ord[bank] = -1;
++        p.prestaged[bank].clear();
++        return true;
++    }
++
++    const size_t hit_base = size_t(r.il) * size_t(n_expert);
++    const bool have_hits = hit_base + size_t(n_expert) <= c.prefill_hits.size();
++    auto score_of = [&](int e) -> float {
++        const int32_t key = lru.make_key(r.il, e);
++        float sc = (key >= 0 && size_t(key) < lru.crf.size()) ? lru.crf[key] : 0.0f;
++        if (have_hits) {
++            sc += float(c.prefill_hits[hit_base + size_t(e)]);
++        }
++        return sc;
++    };
++
++    // Speculative hot-expert pre-stage:
++    // 1) Resident GPU-cache experts (fast D2D copy, zero PCIe H2D cost)
++    // 2) Top-K non-resident experts ranked by CRF + historical prefill frequency (or contiguous prefix if cold)
++    std::vector<uint8_t> pre(n_expert, 0);
++    size_t n_d2d = 0;
++    std::vector<int> non_res;
++    non_res.reserve(n_expert);
++    bool has_score = false;
++    for (int e = 0; e < n_expert; ++e) {
++        if (resident(e) >= 0) {
++            pre[e] = 1;
++            ++n_d2d;
++        } else {
++            if (score_of(e) > 0.0f) {
++                has_score = true;
++            }
++            non_res.push_back(e);
++        }
++    }
++
++    size_t h2d_budget = 0;
++    if (has_override) {
++        if (n_d2d > k_override) {
++            std::vector<int> res_list;
++            res_list.reserve(n_d2d);
++            for (int e = 0; e < n_expert; ++e) {
++                if (pre[e]) {
++                    res_list.push_back(e);
++                }
++            }
++            std::partial_sort(res_list.begin(), res_list.begin() + k_override, res_list.end(),
++                [&](int a, int b) {
++                    const float sa = score_of(a), sb = score_of(b);
++                    return sa != sb ? sa > sb : a < b;
++                });
++            pre.assign(n_expert, 0);
++            for (size_t i = 0; i < k_override; ++i) {
++                pre[res_list[i]] = 1;
++            }
++            n_d2d = k_override;
++        }
++        h2d_budget = k_override > n_d2d ? k_override - n_d2d : 0;
++    } else {
++        const size_t max_k = std::max<size_t>(1, size_t(n_expert) / 2);
++        const size_t min_k = std::min<size_t>(32, max_k);
++        const size_t k_tok = std::clamp<size_t>((size_t(p.ubatch_tokens) * size_t(n_expert)) / 8192, min_k, max_k);
++        const size_t half_k = std::max<size_t>(min_k / 2, k_tok / 2);
++        const size_t reduced = k_tok > n_d2d / 2 ? k_tok - n_d2d / 2 : 0;
++        h2d_budget = std::min<size_t>(k_tok, std::max<size_t>(half_k, reduced));
++    }
++    h2d_budget = std::min<size_t>(h2d_budget, non_res.size());
++
++    if (h2d_budget > 0) {
++        if (has_score && h2d_budget < non_res.size()) {
++            std::partial_sort(non_res.begin(), non_res.begin() + h2d_budget, non_res.end(),
++                [&](int a, int b) {
++                    const float sa = score_of(a), sb = score_of(b);
++                    return sa != sb ? sa > sb : a < b;
++                });
++        }
++        for (size_t i = 0; i < h2d_budget; ++i) {
++            pre[non_res[i]] = 1;
++        }
++    }
++
++    const size_t n_pre = n_d2d + h2d_budget;
++    if (n_pre == 0) {
++        p.prestaged_ord[bank] = -1;
++        p.prestaged[bank].clear();
++        return true;
++    }
++
++    p.prestaged[bank] = pre;
++    p.prestaged_ord[bank] = int64_t(ordinal);
++
++    auto submit = [&c, &p, ordinal, pre = std::move(pre), n_pre]() {
++        const int64_t t_st = ggml_time_us();
++        const auto & r = p.routes[ordinal];
++        const auto & l = c.layers[r.il];
++        const auto & pool = *p.pool;
++        const auto & lru = pool.lru;
++        const int bank = int(ordinal & 1);
++        if (!ggml_cuda_prefill_begin(p.cuda, bank)) {
++            return false;
++        }
++        auto resident = [&](int e) {
++            if (&c.groups[l.ig] != &pool) {
++                return -1;
++            }
++            const int s = lru.slot_map[r.il][e];
++            return s >= 0 && s < p.head && lru.key_of[s] == lru.make_key(r.il, e) ? s : -1;
++        };
++        for (int ip = 0; ip < 2; ++ip) {
++            for (int first = 0, last; first < lru.n_expert; first = last) {
++                if (!pre[first]) {
++                    last = first + 1;
++                    continue;
++                }
++                const int s = resident(first);
++                last = first + 1;
++                while (last < lru.n_expert && pre[last] &&
++                        resident(last) == (s < 0 ? -1 : s + last - first)) {
++                    ++last;
++                }
++                const size_t n = size_t(last - first);
++                const bool pad_next = last < lru.n_expert && !pre[last];
++                p.touched[bank] = std::max(p.touched[bank], pad_next ? last + 1 : last);
++                const auto * src = s < 0 ? l.experts[ip] : pool.banks[ip];
++                const size_t bytes = src->nb[2];
++                const size_t pad = pad_next ? std::min<size_t>(bytes, 512) : 0;
++                auto * dst = (char *) r.weights[ip]->data + first*bytes;
++                const auto * from = (const char *) src->data + (s < 0 ? first : s)*bytes;
++                const size_t copy_bytes = n*bytes + (s < 0 ? pad : 0);
++                if (!ggml_cuda_prefill_copy(p.cuda, dst, from, copy_bytes, s >= 0, r.pinned[ip])) {
++                    return false;
++                }
++                if (pad && s >= 0 && !ggml_cuda_prefill_copy(p.cuda, dst + n*bytes, nullptr, pad, false, false)) {
++                    return false;
++                }
++                (s < 0 ? c.bulk.h2d : c.bulk.d2d) += copy_bytes;
++                if (ip == 1) {
++                    (s < 0 ? c.bulk.misses : c.bulk.reused) += n;
++                }
++            }
++            if (!p.guard_zeroed[bank]) {
++                p.touched[bank] = p.stride;
++                auto * w = r.weights[ip];
++                if (!ggml_cuda_prefill_copy(p.cuda, (char *) w->data + ggml_nbytes(w), nullptr, w->nb[2], false, false)) {
++                    return false;
++                }
++            }
++            if (ip == 1) {
++                p.guard_zeroed[bank] = true;
++            }
++        }
++        c.bulk.prestaged += n_pre;
++        c.bulk.stage_ms += (ggml_time_us() - t_st)/1000.0;
++        return ggml_cuda_prefill_flush(p.cuda);
++    };
++    if (!p.bounce) {
++        return submit();
++    }
++    try {
++        p.producer = std::async(std::launch::async, submit);
++        return true;
++    } catch (const std::exception &) {
++        return false;
++    }
++#else
++    GGML_UNUSED(ordinal);
++    return false;
++#endif
++}
++
++bool llama_moe_cache::stage_layer(size_t ordinal) {
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++    auto & c = *pimpl;
++    auto & p = *c.plan;
++    if (!ordinal && (!p.selective || p.phase == 0)) {
++        --c.bulk.fallback;
++        ++c.bulk.batches;
++        c.bulk.leased = size_t(2)*p.stride*p.pair_bytes;
++        c.bulk.selective = p.selective;
++        c.bulk.lookahead = p.lookahead;
++        if (!c.prefill_logged) {
++            c.prefill_logged = true;
++            LLAMA_LOG_INFO("llama_moe_cache: prefill streaming active (mode=%s, leased=%.1f MiB, %zu layers, bounce=%d)\n",
++                p.selective ? (p.lookahead ? "selective+lookahead" : "selective") : "dense",
++                c.bulk.leased/1048576.0, p.routes.size(), (int) p.bounce);
++        }
++        if (p.selective) {
++            return !p.lookahead || prestage_layer(0);
++        }
++    }
++    const auto & r = p.routes[ordinal];
++    const auto & pool = *p.pool;
++    const auto & lru = pool.lru;
++    const int bank = int(ordinal & 1);
++    std::vector<uint8_t> used;
++    std::vector<uint8_t> to_copy;
++    size_t n_used = lru.n_expert;
++    size_t pre_hits = 0;
++    bool has_prestage = false;
++    double ids_ms = 0.0;
++    if (p.selective) {
++        const int64_t t_ids = ggml_time_us();
++        const size_t n_k = size_t(r.ids->ne[0]);
++        const size_t n_tok = size_t(r.ids->ne[1]);
++        p.ids_buf.resize(n_k*n_tok);
++        if (!ggml_cuda_prefill_read_ids(p.cuda, r.ids->data, n_k*sizeof(int32_t), r.ids->nb[1], n_tok, p.ids_buf.data())) {
++            return false;
++        }
++        // Ensure any in-flight lookahead bounce producer finishes before accessing shared plan/stats/transfer state.
++        if (!p.join()) {
++            return false;
++        }
++        used.assign(lru.n_expert, 0);
++        n_used = 0;
++        const size_t hit_base = size_t(r.il) * size_t(lru.n_expert);
++        const bool have_hits = hit_base + size_t(lru.n_expert) <= c.prefill_hits.size();
++        for (int32_t id : p.ids_buf) {
++            if (id < 0 || id >= lru.n_expert) {
++                return false;
++            }
++            if (!used[id]) {
++                used[id] = 1;
++                ++n_used;
++                if (have_hits) {
++                    ++c.prefill_hits[hit_base + size_t(id)];
++                }
++            }
++        }
++        to_copy = used;
++        has_prestage = p.prestaged_ord[bank] == int64_t(ordinal) && p.prestaged[bank].size() == size_t(lru.n_expert);
++        if (has_prestage) {
++            for (int e = 0; e < lru.n_expert; ++e) {
++                if (used[e] && p.prestaged[bank][e]) {
++                    to_copy[e] = 0;
++                    ++pre_hits;
++                }
++            }
++            c.bulk.prestage_hits += pre_hits;
++            p.prestaged_ord[bank] = -1;
++            p.prestaged[bank].clear();
++        }
++        ids_ms = (ggml_time_us() - t_ids)/1000.0;
++        c.bulk.ids_ms += ids_ms;
++        c.bulk.selected += n_used;
++        c.bulk.skipped += size_t(lru.n_expert) - n_used;
++    } else {
++        c.bulk.selected += size_t(lru.n_expert);
++    }
++    auto submit = [&c, &p, ordinal, used = std::move(used), to_copy = std::move(to_copy), n_used, pre_hits, has_prestage, ids_ms]() {
++        const int64_t t_st = ggml_time_us();
++        const auto & r = p.routes[ordinal];
++        const auto & l = c.layers[r.il];
++        const auto & pool = *p.pool;
++        const auto & lru = pool.lru;
++        const int bank = int(ordinal & 1);
++        if (has_prestage ? !ggml_cuda_prefill_set_device(p.cuda) : !ggml_cuda_prefill_begin(p.cuda, bank)) {
++            return false;
++        }
++        auto resident = [&](int e) {
++            if (&c.groups[l.ig] != &pool) {
++                return -1;
++            }
++            const int s = lru.slot_map[r.il][e];
++            return s >= 0 && s < p.head && lru.key_of[s] == lru.make_key(r.il, e) ? s : -1;
++        };
++        size_t layer_h2d = 0, layer_d2d = 0;
++        for (int ip = 0; ip < 2; ++ip) {
++            for (int first = 0, last; first < lru.n_expert; first = last) {
++                if (p.selective && !to_copy[first]) {
++                    last = first + 1;
++                    continue;
++                }
++                const int s = resident(first);
++                last = first + 1;
++                while (last < lru.n_expert && (!p.selective || to_copy[last]) &&
++                        resident(last) == (s < 0 ? -1 : s + last - first)) {
++                    ++last;
++                }
++                const size_t n = size_t(last - first);
++                // Pad only when expert `last` is truly unused by the router (!used[last]), never clobbering a pre-staged selected expert.
++                const bool pad_next = p.selective && last < lru.n_expert && !used[last];
++                p.touched[bank] = std::max(p.touched[bank], pad_next ? last + 1 : last);
++                const auto * src = s < 0 ? l.experts[ip] : pool.banks[ip];
++                const size_t bytes = src->nb[2];
++                const size_t pad = pad_next ? std::min<size_t>(bytes, 512) : 0;
++                auto * dst = (char *) r.weights[ip]->data + first*bytes;
++                const auto * from = (const char *) src->data + (s < 0 ? first : s)*bytes;
++                const size_t copy_bytes = n*bytes + (s < 0 ? pad : 0);
++                if (!ggml_cuda_prefill_copy(p.cuda, dst, from, copy_bytes, s >= 0, r.pinned[ip])) {
++                    return false;
++                }
++                if (pad && s >= 0 && !ggml_cuda_prefill_copy(p.cuda, dst + n*bytes, nullptr, pad, false, false)) {
++                    return false;
++                }
++                (s < 0 ? c.bulk.h2d : c.bulk.d2d) += copy_bytes;
++                (s < 0 ? layer_h2d : layer_d2d) += copy_bytes;
++                if (ip == 1) {
++                    (s < 0 ? c.bulk.misses : c.bulk.reused) += n;
++                }
++            }
++            if (!p.guard_zeroed[bank]) {
++                p.touched[bank] = p.stride;
++                auto * w = r.weights[ip];
++                if (!ggml_cuda_prefill_copy(p.cuda, (char *) w->data + ggml_nbytes(w), nullptr, w->nb[2], false, false)) {
++                    return false;
++                }
++            }
++            if (ip == 0) {
++                if (!ggml_cuda_prefill_ready_up(p.cuda, bank)) {
++                    return false;
++                }
++            } else {
++                p.guard_zeroed[bank] = true;
++                if (!ggml_cuda_prefill_ready(p.cuda, bank)) {
++                    return false;
++                }
++            }
++        }
++        ++c.bulk.staged;
++        const double st_ms = (ggml_time_us() - t_st)/1000.0;
++        c.bulk.stage_ms += st_ms;
++        if (c.trace_prefill) {
++            fprintf(stderr, "PREFILL_TRACE mode=%s ord=%zu il=%d used=%zu/%d pre_hit=%zu h2d_mib=%.2f d2d_mib=%.2f ids_ms=%.3f stage_ms=%.3f\n",
++                    p.selective ? (p.lookahead ? "selective_lookahead" : "selective") : "dense", ordinal, r.il, n_used, lru.n_expert,
++                    pre_hits, layer_h2d/1048576.0, layer_d2d/1048576.0, ids_ms, st_ms);
++        }
++        return true;
++    };
++    if (!p.bounce) {
++        return submit();
++    }
++    try {
++        p.producer = std::async(std::launch::async, submit);
++        return true;
++    } catch (const std::exception &) {
++        return false;
++    }
++#else
++    GGML_UNUSED(ordinal);
++    return false;
++#endif
++}
++
++bool llama_moe_cache::end_prefill() {
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++    auto & c = *pimpl;
++    auto & p = *c.plan;
++    const bool complete = p.join() && p.phase == 0 && p.released == p.routes.size();
++    const int last_bank = p.routes.empty() ? -1 : int((p.routes.size() - 1) & 1);
++    const int64_t t_dr = ggml_time_us();
++    const bool drained = ggml_cuda_prefill_drain(p.cuda, last_bank, !complete);
++    c.bulk.drain_ms += (ggml_time_us() - t_dr)/1000.0;
++    ggml_backend_sched_set_prefill(p.sched, nullptr, nullptr, nullptr);
++    auto & g = *p.pool;
++    for (int bank = 0; bank < 2; ++bank) {
++        if (p.touched[bank]) {
++            const int first = p.head + bank*p.stride;
++            g.lru.invalidate_range(first, first + p.touched[bank]);
++            g.dev.host_newer = true;
++            g.dev.dev_newer = false;
++        }
++    }
++    // A corrupt or stale forward entry was treated as a miss during staging.
++    // Do not let such an alias become a decode hit after the lease is returned.
++    for (int il : g.layers) {
++        for (int e = 0; e < g.lru.n_expert; ++e) {
++            int32_t & s = g.lru.slot_map[il][e];
++            if (s != g.lru.empty && (s < 0 || s >= g.n_slots || g.lru.key_of[s] != g.lru.make_key(il, e))) {
++                s = g.lru.empty;
++                g.dev.host_newer = true;
++                g.dev.dev_newer = false;
++            }
++        }
++    }
++    // Keep the pool's final padding pair zero on a cancelled or failed traversal.
++    if (!complete) {
++        for (auto * w : g.banks) {
++            ggml_backend_tensor_memset(w, 0, g.n_slots*w->nb[2], w->nb[2]);
++        }
++    }
++    for (auto & route : p.routes) {
++        for (auto * view : route.weights) {
++            if (view) {
++                view->buffer = nullptr;
++                view->data = nullptr;
++                view->view_src = view->src[0] = nullptr;
++            }
++        }
++    }
++    c.plan.reset();
++    return complete && drained;
++#else
++    return false;
++#endif
++}
++
+ bool llama_moe_cache::can_prefetch(const llm_graph_context & g, int32_t il) const {
+     if (g.cparams.moe_random_routing || il < 0 || size_t(il) >= pimpl->layers.size()) {
+         return false;
+     }
+     const int32_t ig = pimpl->layers[il].ig;
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++    if (pimpl->plan && pimpl->plan->selective) {
++        return ig >= 0;
++    }
++#endif
+     return pimpl->prefetch && ig >= 0 && pimpl->lookup_in_graph(g, ig);
+ }
+ 
+@@ -2966,6 +3753,29 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+     ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
+     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
+     if (slot_map == nullptr) {
++#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
++        if (pimpl->plan && pimpl->plan->selective) {
++            auto & p = *pimpl->plan;
++            for (size_t j = 0; j < p.routes.size(); ++j) {
++                if (p.routes[j].il == il) {
++                    ggml_tensor * end_node = nullptr;
++                    for (int k = ggml_graph_n_nodes(g.gf) - 1; k >= 0; --k) {
++                        ggml_tensor * cand = ggml_graph_node(g.gf, k);
++                        if (!prefill_is_view_op(cand->op)) {
++                            end_node = cand;
++                            break;
++                        }
++                    }
++                    if (end_node) {
++                        p.routes[j].ids = selected_experts;
++                        p.routes[j].router_end = end_node;
++                        p.node_tags.emplace(end_node, -(int(j + 1)*4 + 2));
++                    }
++                    break;
++                }
++            }
++        }
++#endif
+         return skip();
+     }
+     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 0bb5f6fdc014a050301ea344e5b267e543a747f4..75088000d15d42a65f4b426240ebf149270c08e6 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -108,6 +108,14 @@ public:
+     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
+     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
+ 
++    // One-shot, exclusive bulk prefill graph. The scheduler owns no staged weights.
++    bool begin_prefill(ggml_backend_sched_t sched, uint32_t tokens, bool eligible);
++    ggml_tensor * prefill_weight(const llm_graph_context & g, ggml_tensor * w, int32_t il) const;
++    bool prepare_prefill(ggml_cgraph * graph);
++    bool prestage_layer(size_t ordinal);
++    bool stage_layer(size_t ordinal);
++    bool end_prefill();
++
+     // the largest ubatch that copies no host experts to a device, 0 if none
+     uint32_t borrow_n_tokens() const;
+ 
+-- 
+2.53.0
+

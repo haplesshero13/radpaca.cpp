@@ -1,0 +1,43 @@
+From 20b70af202ed3d7826141496d562a7c1fe9d0dd9 Mon Sep 17 00:00:00 2001
+From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:50:31 +0000
+Subject: [PATCH] fix(common): guard get_value_from_env neg_env check when env
+ lacks LLAMA_ARG_ prefix
+
+---
+ common/arg.cpp | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 4f7cf7e67cc93df61eaaf989c8a2925b854b2995..5041fec3c2237af12d634bf6562a8a82f4f4d0bc 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -106,10 +106,12 @@ bool common_arg::get_value_from_env(std::string & output) const {
+         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+         std::string neg_env = env;
+         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
+-        char * neg_value = std::getenv(neg_env.c_str());
+-        if (neg_value) {
+-            output = "0"; // falsey
+-            return true;
++        if (neg_env != env) {
++            char * neg_value = std::getenv(neg_env.c_str());
++            if (neg_value) {
++                output = "0"; // falsey
++                return true;
++            }
+         }
+     }
+     char * value = std::getenv(env);
+@@ -125,7 +127,7 @@ bool common_arg::has_value_from_env() const {
+         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+         std::string neg_env = env;
+         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
+-        if (std::getenv(neg_env.c_str())) {
++        if (neg_env != env && std::getenv(neg_env.c_str())) {
+             return true;
+         }
+     }
+-- 
+2.53.0
+

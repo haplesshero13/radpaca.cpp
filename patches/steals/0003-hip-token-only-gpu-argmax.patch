@@ -1,0 +1,602 @@
+From b971d698a77f6b2aad404f894d8d598b9a14c478 Mon Sep 17 00:00:00 2001
+From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:15:32 +0000
+Subject: [PATCH] perf(speculative): port token-only GPU argmax for draft and
+ greedy target
+
+---
+ common/sampling.cpp                 |  60 ++++++++++++
+ common/sampling.h                   |   6 ++
+ common/speculative.cpp              |  54 ++++++++---
+ ggml/src/ggml-cuda/argmax.cu        |   8 +-
+ src/llama-ext.h                     |   8 ++
+ src/llama-model.cpp                 |  41 ++++++++
+ src/llama-sampler.cpp               |   5 +
+ src/llama-sampler.h                 |   2 +
+ tests/CMakeLists.txt                |   3 +
+ tests/test-target-greedy-argmax.cpp | 143 ++++++++++++++++++++++++++++
+ tools/server/server-context.cpp     |  45 ++++++++-
+ 11 files changed, 355 insertions(+), 20 deletions(-)
+ create mode 100644 tests/test-target-greedy-argmax.cpp
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index f29693d653c14b881c805cd227372e69b5ed3779..e8707660836153ba55185c8f47a58e29c667c491 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1026,6 +1026,55 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
+     return gsmpl->chain;
+ }
+ 
++bool common_sampler_is_argmax(const struct common_sampler * gsmpl, const struct llama_sampler ** logit_bias) {
++    if (logit_bias) {
++        *logit_bias = nullptr;
++    }
++    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || gsmpl->params.n_probs != 0) {
++        return false;
++    }
++    const auto & p = gsmpl->params;
++    const int32_t n = llama_sampler_chain_n(gsmpl->chain);
++    bool active = false; // an enabled sampler ran before this one
++    for (int32_t i = 0; i < n; ++i) {
++        const llama_sampler * smpl = llama_sampler_chain_get(gsmpl->chain, i);
++        std::string name = llama_sampler_name(smpl);
++        if (!name.empty() && (name[0] == '+' || name[0] == '-')) {
++            name.erase(0, 1); // backend support marker
++        }
++        bool keeps_top;
++        if (!name.empty() && name[0] == '?') {
++            keeps_top = true; // llama_sampler_init_empty("?name"): the sampler was disabled at init
++        } else if (name == "greedy") {
++            return i == n - 1;
++        } else if (name == "logit-bias" && !active && logit_bias) {
++            // user bias + ignore_eos / suppressed tokens: replayed on the backend before its argmax
++            // (the same logit + bias add), so it must come before anything that reorders or masks
++            *logit_bias = smpl;
++            continue;
++        } else if (name == "top-k" || name == "top-p" || name == "min-p" || name == "top-n-sigma" ||
++                   name == "temp" || name == "temp-ext") {
++            keeps_top = true; // filters always keep the top token, positive scaling keeps the order
++        } else if (name == "penalties") {
++            keeps_top = p.penalty_last_n == 0 ||
++                (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f);
++        } else if (name == "dry") {
++            keeps_top = p.dry_multiplier == 0.0f || p.dry_base < 1.0f || p.dry_penalty_last_n == 0;
++        } else if (name == "typical") {
++            keeps_top = p.typ_p >= 1.0f;
++        } else if (name == "xtc") {
++            keeps_top = p.xtc_probability <= 0.0f || p.xtc_threshold > 0.5f;
++        } else {
++            keeps_top = false; // late logit-bias, dist, mirostat, adaptive-p, infill, unknown
++        }
++        if (!keeps_top) {
++            return false;
++        }
++        active = active || name[0] != '?';
++    }
++    return false;
++}
++
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+     llama_synchronize(ctx);
+ 
+@@ -1039,6 +1088,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
++    // v2_c3: a token-only backend chain (llama_attach_target_argmax) copies back no logits row, so
++    // set_logits() would spend ~80-160 us/row filling 262k candidates from a stale host buffer
++    if (!grmr && !rbudget) {
++        const llama_token tok = llama_get_sampled_token_ith(ctx, idx);
++        if (tok != LLAMA_TOKEN_NULL && !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
++            gsmpl->cur.assign(1, llama_token_data{tok, 0.0f, 1.0f});
++            cur_p = { gsmpl->cur.data(), 1, 0, false };
++            return tok;
++        }
++    }
++
+     {
+         // S2: the fast path only where the chain is the first thing to touch the logits
+         const bool allow_fast = !(grammar_first && grammar_should_apply(gsmpl)) &&
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..4c7bf34e709d582459adaf98a09dbe07c5113d73 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -55,6 +55,12 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
+ // get the underlying llama_sampler_chain
+ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
+ 
++// v2_c3: true when the CPU chain can only ever return argmax(logits + bias): no grammar, no reasoning
++// budget, an optional logit bias first, every other sampler keeps the top token and the last is greedy.
++// *logit_bias gets that bias sampler (or nullptr). Such a request may run on a token-only backend
++// argmax (llama_attach_target_argmax).
++bool common_sampler_is_argmax(const struct common_sampler * gsmpl, const struct llama_sampler ** logit_bias = nullptr);
++
+ // extended sampling implementation:
+ //
+ // - set logits
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index bd914993ce72d74fee813f4df30eb70b6de43d91..31d3cd0eb0808265207d7ddc2495ab0cb97c6ca0 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -18,6 +18,7 @@
+ #include <cassert>
+ #include <cmath>
+ #include <cstring>
++#include <cstdlib>
+ #include <fstream>
+ #include <iomanip>
+ #include <map>
+@@ -2220,6 +2221,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // backend sampler chain per seq, attached to ctx_dft
+     std::vector<llama_sampler *> backend_chains;
+ 
++    std::vector<bool> token_only;
++
+     int32_t n_embd = 0;
+ 
+     // One MTP draft driver, three modes (set once in the ctor):
+@@ -2373,8 +2376,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         // offload draft sampling to the backend
+         backend_chains.assign(n_seq, nullptr);
++        token_only.assign(n_seq, false);
++        const char * opt = std::getenv("LLAMA_DRAFT_GPU_ARGMAX");
++        const bool use_argmax = opt && std::strcmp(opt, "1") == 0 &&
++                !this->params.probabilistic && this->params.p_min == 0.0f;
+         if (this->params.backend_sampling) {
+             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (use_argmax) {
++                    if (auto * fast = llama_attach_draft_argmax(ctx_dft, seq_id)) {
++                        backend_chains[seq_id] = fast;
++                        token_only[seq_id] = true;
++                        SPC_INF("MTP backend argmax enabled for seq_id=%d\n", (int) seq_id);
++                        continue;
++                    }
++                    SPC_WRN("MTP backend argmax unavailable for seq_id=%d, trying top-k\n", (int) seq_id);
++                }
+                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+ 
+@@ -2941,28 +2957,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 auto * smpl = smpls[seq_id].get();
+ 
+-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
++                llama_token id;
++                const llama_token_data_array * cur_p = nullptr;
++                if (token_only[seq_id]) {
++                    // common_sampler_sample would first materialize the absent candidate array.
++                    const llama_token row = llama_get_sampled_token_ith(ctx_dft, i_last[seq_id]);
++                    id = llama_draft_to_target(llama_get_model(ctx_dft), row);
++                } else {
++                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+ 
+-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
++                    cur_p = common_sampler_get_candidates(smpl, true);
+ 
+-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+-                }
++                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
++                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
++                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
++                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
++                    }
+ 
+-                // add drafted token for each sequence
+-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
++                    // add drafted token for each sequence
++                    id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+ 
+-                // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
+-                    drafting[seq_id] = false;
+-                    n_drafting--;
++                    // only collect very high-confidence draft tokens
++                    if (cur_p->data[0].p < params.p_min) {
++                        drafting[seq_id] = false;
++                        n_drafting--;
+ 
+-                    continue;
++                        continue;
++                    }
+                 }
+ 
++                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                 common_sampler_accept(smpl, id, true);
+ 
+                 auto & dp = dparams.at(seq_id);
+diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
+index 19c2ff879cd885d888cbea10e7dbd6113507dec1..1bacb6bb09beff8ad5800084e04357442fdb40e8 100644
+--- a/ggml/src/ggml-cuda/argmax.cu
++++ b/ggml/src/ggml-cuda/argmax.cu
+@@ -14,7 +14,9 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
+     const float * rowx = x + row * ncols;
+ 
+     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
+-        const float val = rowx[col];
++        // CPU greedy starts at column zero. A leading NaN therefore wins.
++        const float xcol = rowx[col];
++        const float val = col == 0 && isnan(xcol) ? INFINITY : xcol;
+         if (val > maxval || (argmax < 0 && val == maxval)) {
+             maxval = val;
+             argmax = col;
+@@ -25,7 +27,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
+     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+         const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+         const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+-        if (val > maxval) {
++        if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+             maxval = val;
+             argmax = col;
+         }
+@@ -54,7 +56,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
+             for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+                 const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+                 const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+-                if (val > maxval) {
++                if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+                     maxval = val;
+                     argmax = col;
+                 }
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index e49d363a7768f930ab4afaf9b621d07b865ac325..44cb085e1dc04a3d43f118fffc95abce38985299 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -17,6 +17,14 @@
+ // llama architecture queries
+ //
+ 
++// Install an owned, token-only chain on a supported MTP context. Caller detaches and frees it.
++LLAMA_API llama_sampler * llama_attach_draft_argmax(llama_context * ctx, llama_seq_id seq_id);
++// v2_c3: the same token-only argmax chain for any GPU-output context, e.g. the target of a pure
++// greedy request, optionally after a clone of logit_bias (e.g. ignore_eos masking). Only the sampled
++// token is copied back, no logits row. Caller detaches and frees it.
++LLAMA_API llama_sampler * llama_attach_target_argmax(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * logit_bias);
++LLAMA_API llama_token llama_draft_to_target(const llama_model * model, llama_token row);
++
+ // all the LLM architectures known to the library
+ LLAMA_API std::vector<llm_arch> llama_arch_all();
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f3e7650c1ae2a0576507a114ccd1060fc7247c55..b610a59a4d4a2b147a0926a1eb64711f9cd03b3f 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "llama-arch.h"
+ #include "llama-ext.h"
++#include "llama-sampler.h"
+ #include "llama-hparams.h"
+ #include "llama-impl.h"
+ #include "llama-mmap.h"
+@@ -4611,6 +4612,46 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+     return res;
+ }
+ 
++static llama_sampler * llama_attach_argmax_chain(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * pre = nullptr) {
++    auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
++    if (pre) {
++        llama_sampler_chain_add(chain, llama_sampler_clone(pre));
++    }
++    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
++    auto * state = static_cast<llama_sampler_chain *>(chain->ctx);
++    // set_sampler can succeed even if an individual op failed the backend probe; the backend part of a
++    // chain is a prefix, so a backend greedy means the whole chain runs on the backend
++    if (!llama_set_sampler(ctx, seq_id, chain) || !state->samplers.back().is_backend) {
++        llama_set_sampler(ctx, seq_id, nullptr);
++        llama_sampler_free(chain);
++        return nullptr;
++    }
++    state->draft_token_only = true;
++    return chain;
++}
++
++llama_sampler * llama_attach_draft_argmax(llama_context * ctx, llama_seq_id seq_id) {
++    const auto * model = llama_get_model(ctx);
++    if (model->arch != LLM_ARCH_NEMOCHONK || !model->hparams.n_layer_nextn ||
++            ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++        return nullptr;
++    }
++    return llama_attach_argmax_chain(ctx, seq_id);
++}
++
++llama_sampler * llama_attach_target_argmax(llama_context * ctx, llama_seq_id seq_id, const llama_sampler * logit_bias) {
++    const auto * model = llama_get_model(ctx);
++    if (ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++        return nullptr;
++    }
++    return llama_attach_argmax_chain(ctx, seq_id, logit_bias);
++}
++
++llama_token llama_draft_to_target(const llama_model * model, llama_token row) {
++    GGML_ASSERT(row >= 0 && (size_t) row < model->vocab.n_tokens());
++    return row;
++}
++
+ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
+ 
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index f6b16cc9f1befd4c88ec831aa2d3af1fbdf4d4ee..7f0bf18dfbc775c66fabd77573bc674ad36bd125 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -807,6 +807,11 @@ static void llama_sampler_chain_backend_apply(
+             smpl_cur.ptr->iface->backend_apply(smpl_cur.ptr, ctx, gf, data);
+         }
+     }
++
++    if (chain->draft_token_only) {
++        GGML_ASSERT(data->sampled && !data->probs && !data->candidates);
++        data->logits = nullptr; // build_sampling would otherwise request a second, full D2H copy
++    }
+ }
+ 
+ static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index e5db2982bd3e01d6823b09e9c3d3e059911526fe..78952e1dbf60fc7924d88275b89a1e2df277b4ae 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -33,6 +33,8 @@ struct llama_sampler_chain {
+     mutable int64_t t_sample_us;
+ 
+     mutable int32_t n_sample;
++
++    bool draft_token_only = false; // private single-greedy MTP chain
+ };
+ 
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 35789c6e2cc35ade3d2900e7433e46ae02d2e203..e2c95b8efdcbe296d024ac343b5ca91dedaefc37 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -169,6 +169,9 @@ if (LLAMA_LLGUIDANCE)
+     llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
+ endif ()
+ 
++# v2_c3: the target greedy argmax gate, CPU only (runs on Windows shared builds too)
++llama_build_and_test(test-target-greedy-argmax.cpp LABEL behavior ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-spm.gguf)
++
+ # llama_context state tests: KV and recurrent state save, load, copy, rollback
+ set(LLAMA_CONTEXT_TEST_SRC
+     test-llama-context.cpp
+diff --git a/tests/test-target-greedy-argmax.cpp b/tests/test-target-greedy-argmax.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1039444b3b84add1a218052b9508c650483afac1
+--- /dev/null
++++ b/tests/test-target-greedy-argmax.cpp
+@@ -0,0 +1,143 @@
++// v2_c3: LLAMA_TARGET_GREEDY_ARGMAX verifies on a GPU argmax only when common_sampler_is_argmax()
++// says the CPU chain can only ever return argmax(logits + bias). This test pins that gate (CPU only):
++//  - every config the gate accepts picks first_argmax(logits + bias) on random rows, through the real
++//    chain and through the [bias clone, greedy] chain that llama_attach_target_argmax installs
++//  - configs whose chain can move the top token (penalties, dry, typical, xtc, dist, grammar) are refused
++
++#include "common.h"
++#include "sampling.h"
++#include "llama.h"
++
++#include <cmath>
++#include <cstdio>
++#include <functional>
++#include <random>
++#include <vector>
++
++static llama_token chain_pick(llama_sampler * chain, const std::vector<float> & logits) {
++    std::vector<llama_token_data> cur(logits.size());
++    for (size_t i = 0; i < logits.size(); ++i) {
++        cur[i] = llama_token_data{ (llama_token) i, logits[i], 0.0f };
++    }
++    llama_token_data_array arr = { cur.data(), cur.size(), -1, false };
++    llama_sampler_apply(chain, &arr);
++    return arr.data[arr.selected].id;
++}
++
++static llama_token first_argmax(const std::vector<float> & logits) {
++    size_t best = 0;
++    for (size_t i = 1; i < logits.size(); ++i) {
++        if (logits[i] > logits[best]) {
++            best = i;
++        }
++    }
++    return (llama_token) best;
++}
++
++struct test_case {
++    const char * name;
++    std::function<void(common_params_sampling &)> set;
++    bool argmax;
++};
++
++int main(int argc, char ** argv) {
++    if (argc < 2) {
++        fprintf(stderr, "usage: %s <vocab.gguf>\n", argv[0]);
++        return 1;
++    }
++
++    llama_backend_init();
++    auto mparams = llama_model_default_params();
++    mparams.vocab_only = true;
++    llama_model * model = llama_model_load_from_file(argv[1], mparams);
++    if (!model) {
++        fprintf(stderr, "failed to load %s\n", argv[1]);
++        return 1;
++    }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++    int32_t n_suppress = 0;
++    llama_vocab_get_suppress_tokens(vocab, &n_suppress);
++    if (n_suppress != 0) {
++        fprintf(stderr, "vocab has suppressed tokens, pick another vocab\n");
++        return 1;
++    }
++
++    const std::vector<test_case> cases = {
++        { "run2 chain: top-k 40, top-p .95, min-p .05, temp 0", [](auto & p) { p.temp = 0.0f; }, true },
++        { "top-k 1 last, temp .8", [](auto & p) { p.temp = 0.8f; p.top_k = 1; p.samplers = { COMMON_SAMPLER_TYPE_TOP_K }; }, true },
++        { "disabled repeat penalty window", [](auto & p) { p.temp = 0.0f; p.penalty_repeat = 1.3f; p.penalty_last_n = 0; }, true },
++        { "xtc above 0.5 threshold is a no-op", [](auto & p) { p.temp = 0.0f; p.xtc_probability = 0.5f; p.xtc_threshold = 0.6f; }, true },
++        { "temp .8 -> dist", [](auto & p) { p.temp = 0.8f; }, false },
++        { "temp -1 -> dist after temp", [](auto & p) { p.temp = -1.0f; }, false },
++        { "n_probs keeps dist", [](auto & p) { p.temp = 0.0f; p.n_probs = 5; }, false },
++        { "logit bias +12 / -3", [](auto & p) { p.temp = 0.0f; p.logit_bias = { { 1, 12.0f }, { 2, -3.0f } }; }, true },
++        { "ignore_eos: -inf on tokens 1, 2", [](auto & p) { p.temp = 0.0f; p.logit_bias = { { 1, -INFINITY }, { 2, -INFINITY } }; }, true },
++        { "repeat penalty", [](auto & p) { p.temp = 0.0f; p.penalty_repeat = 1.1f; }, false },
++        { "frequency penalty", [](auto & p) { p.temp = 0.0f; p.penalty_freq = 0.5f; }, false },
++        { "dry", [](auto & p) { p.temp = 0.0f; p.dry_multiplier = 0.8f; }, false },
++        { "typical .9", [](auto & p) { p.temp = 0.0f; p.typ_p = 0.9f; }, false },
++        { "xtc", [](auto & p) { p.temp = 0.0f; p.xtc_probability = 0.5f; p.xtc_threshold = 0.1f; }, false },
++        { "mirostat 2", [](auto & p) { p.temp = 0.0f; p.mirostat = 2; }, false },
++        { "temperature not last", [](auto & p) { p.temp = 0.0f; p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_MIN_P }; }, false },
++        { "user grammar", [](auto & p) { p.temp = 0.0f; p.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, "root ::= [a-z]+"); }, false },
++    };
++
++    std::mt19937 rng(35028);
++    std::normal_distribution<float> noise(0.0f, 2.5f);
++    std::uniform_int_distribution<int> pick(0, n_vocab - 1);
++    std::uniform_real_distribution<float> margin(0.0f, 2.0f);
++
++    int failures = 0;
++    for (const auto & tc : cases) {
++        common_params_sampling params;
++        tc.set(params);
++        common_sampler * smpl = common_sampler_init(model, params);
++        if (!smpl) {
++            fprintf(stderr, "FAIL %-48s: common_sampler_init returned null\n", tc.name);
++            ++failures;
++            continue;
++        }
++        const llama_sampler * bias = nullptr;
++        const bool got = common_sampler_is_argmax(smpl, &bias);
++        // the bias is handed out only to a caller that can replay it; without the out-param it is refused
++        bool ok = got == tc.argmax && (bias != nullptr) == (got && !params.logit_bias.empty()) &&
++                  common_sampler_is_argmax(smpl) == (got && !bias);
++        int mismatches = 0;
++        if (got) {
++            // the chain llama_attach_target_argmax builds, run on the CPU
++            llama_sampler * attached = llama_sampler_chain_init(llama_sampler_chain_default_params());
++            if (bias) {
++                llama_sampler_chain_add(attached, llama_sampler_clone(bias));
++            }
++            llama_sampler_chain_add(attached, llama_sampler_init_greedy());
++            // near-ties (margin 0..2 over a 2.5-sigma field) are where a reordering filter would show;
++            // every other row puts the peak on a biased token
++            std::vector<float> logits(n_vocab);
++            for (int r = 0; r < 200; ++r) {
++                for (auto & l : logits) {
++                    l = noise(rng);
++                }
++                logits[r % 2 && !params.logit_bias.empty() ? params.logit_bias[r / 2 % params.logit_bias.size()].token : pick(rng)] += 10.0f + margin(rng);
++                std::vector<float> biased = logits;
++                for (const auto & b : params.logit_bias) {
++                    biased[b.token] += b.bias;
++                }
++                const llama_token want = first_argmax(biased);
++                mismatches += chain_pick(common_sampler_get(smpl), logits) != want;
++                mismatches += chain_pick(attached, logits) != want;
++            }
++            llama_sampler_free(attached);
++            ok = ok && mismatches == 0;
++        }
++        fprintf(stderr, "%s %-48s: gate=%d expected=%d mismatches=%d\n", ok ? "ok  " : "FAIL", tc.name, got, tc.argmax, mismatches);
++        failures += !ok;
++        common_sampler_free(smpl);
++    }
++
++    llama_model_free(model);
++    llama_backend_free();
++
++    fprintf(stderr, failures ? "%d FAILED\n" : "ALL PASSED\n", failures);
++    return failures ? 1 : 0;
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a80febfaf38e6707fd24dfafcff41898fab8b5e3..051b7d728cc2bfe02d94f4a972e9c9bc3b7baf3c 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -27,6 +27,8 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
++#include <cstring>
+ #include <cinttypes>
+ #include <deque>
+ #include <exception>
+@@ -274,6 +276,11 @@ struct server_slot {
+     llama_context * ctx_tgt = nullptr;
+     llama_context * ctx_dft = nullptr;
+ 
++    // v2_c3: token-only argmax chain on ctx_tgt for pure greedy requests. It stays attached between
++    // such requests, so the scheduler is not re-reserved (~22 ms) for every request
++    llama_sampler_ptr tgt_argmax;
++    std::vector<llama_logit_bias> tgt_argmax_bias; // the request bias it was built with
++
+     common_memory mem;
+ 
+     // multimodal
+@@ -484,7 +491,9 @@ struct server_slot {
+ 
+         n_predict_max = -1;
+ 
+-        llama_set_sampler(ctx_tgt, id, nullptr);
++        if (!tgt_argmax) {
++            llama_set_sampler(ctx_tgt, id, nullptr); // a target argmax is kept, launch detaches it if unwanted
++        }
+ 
+         // clear alora start
+         alora_invocation_start = -1;
+@@ -2997,8 +3006,35 @@ private:
+             // TODO: check verify if this actually works with TTS
+             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+ 
++            // v2_c3 (opt-in): a request whose CPU chain is a pure argmax verifies on a GPU argmax and
++            // copies back one token per row instead of a 1 MiB logits row plus a 262k-candidate sort
++            static const bool tgt_argmax_opt_in = [] {
++                const char * env = std::getenv("LLAMA_TARGET_GREEDY_ARGMAX");
++                return env && std::strcmp(env, "1") == 0;
++            }();
++            const llama_sampler * tgt_bias = nullptr; // e.g. ignore_eos: -inf on every EOG token
++            const bool want_tgt_argmax = tgt_argmax_opt_in && !need_pre_sample_logits &&
++                    (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
++                    common_sampler_is_argmax(slot.smpl.get(), &tgt_bias);
++            const auto & req_bias = task.params.sampling.logit_bias; // suppressed tokens are fixed per vocab
++            const bool same_bias = slot.tgt_argmax_bias.size() == req_bias.size() &&
++                    std::equal(req_bias.begin(), req_bias.end(), slot.tgt_argmax_bias.begin(),
++                        [](const llama_logit_bias & a, const llama_logit_bias & b) { return a.token == b.token && a.bias == b.bias; });
++            if (slot.tgt_argmax && (!want_tgt_argmax || !same_bias)) {
++                llama_set_sampler(ctx_tgt, slot.id, nullptr);
++                slot.tgt_argmax.reset();
++            }
++            if (!slot.tgt_argmax && want_tgt_argmax) {
++                slot.tgt_argmax.reset(llama_attach_target_argmax(ctx_tgt, slot.id, tgt_bias));
++                slot.tgt_argmax_bias = req_bias;
++                SLT_INF(slot, "target greedy argmax %s (%zu biased tokens)\n",
++                        slot.tgt_argmax ? "enabled" : "unavailable, using CPU sampling", req_bias.size());
++            }
++
+             // TODO: tmp until backend sampling is fully implemented
+-            if (use_backend_sampling) {
++            if (slot.tgt_argmax) {
++                // attached by llama_attach_target_argmax
++            } else if (use_backend_sampling) {
+                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+             } else {
+                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
+@@ -3015,6 +3051,11 @@ private:
+             }
+         } else {
+             slot.smpl.reset();
++            if (slot.tgt_argmax) {
++                // logits or all-token outputs (decision, embedding) need ctx_tgt without the argmax
++                llama_set_sampler(ctx_tgt, slot.id, nullptr);
++                slot.tgt_argmax.reset();
++            }
+         }
+ 
+         // the per-request limit takes priority over the global one
+-- 
+2.53.0
+
