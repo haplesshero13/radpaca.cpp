@@ -4,6 +4,19 @@ A standalone **patch-overlay repository** bringing verified **Mistral NemoChonk*
 
 Instead of maintaining a full forked `llama.cpp` tree, `radpaca.cpp` applies 14 atomic, checksum-verified patches directly on top of `rdna-boosts`—modeled directly on `V3sr/chonk.cpp`.
 
+## What Is This For?
+
+Making **Mistral NemoChonk** and **Meta's Muse Glimmer 1.5** run fast on AMD ROCm / RDNA 4 (`gfx1201`) on top of `stew675/llama.cpp` (`rdna-boosts`)—without maintaining a full fork.
+
+Headline results verified on a single **Radeon AI PRO R9700 (32 GiB VRAM)**:
+
+- **NemoChonk Nano 95B (`Q8_0-MXFP4`, `262K` ctx, `1.80 GiB` MTP-2 draft):**
+  - **Decode:** **`37.7–39.4 t/s`** (`39.36 t/s` greedy code, `37.66 t/s` sampled code, `37.83 t/s` 4K RAG synthesis) — **`~+33–39%`** over stock `rdna-boosts` with the `3.53 GiB` draft (`28.25 t/s`), and **`+5.5–8.7%`** over `rdna-boosts`'s cache engine even with the same slim draft.
+  - **Prefill (4,118-tok RAG prompt):** **`857.3 t/s`** — **`+16.5%`** over `rdna-boosts`'s cache engine (`736.0 t/s`), and **`+85.8%`** over unstreamed upstream MoE cache (`461.3 t/s`) via selective MXFP4 prefill streaming + lookahead prestaging.
+  - **Exact parity:** `3/3` byte-for-byte identical greedy outputs (`content` + `reasoning`), `93.6%` MoE cache hit rate, `1.44 GiB` free VRAM headroom.
+- **NemoChonk Flash 422B (`IQ2_XXS`):** kept 100% untouched on `rdna-boosts`'s bounded `moe-expert-cache.cu` arena (`0`-diff invariant enforced; `17.48 t/s` verified on R9700).
+- **Muse Glimmer 1.5 30B (`INT4-Q4_K` + DFlash2 + vision/video):** brings Meta's official GGUF onto `rdna-boosts` with `512K` context, DFlash2 speculative decoding, and multimodal vision/video support (`#35153`).
+
 ## How to Use This
 
 ### 1. Clone & Build (ROCm / HIP)
@@ -151,8 +164,7 @@ Patches are split into two ordered series in [`patches/`](patches/) and indexed 
 
 ## Attribution
 
-- **[`V3sr/chonk.cpp`](https://github.com/V3sr/chonk.cpp)** (ref `18c72893f4c44b520a93840b260b1ea29c7e1ce7`) & **[`V3sr/NemoChonk-Nano-95B-A7B-chonk-GGUF`](https://huggingface.co/V3sr/NemoChonk-Nano-95B-A7B-chonk-GGUF)** — source design for fused `GATED_DELTA_PRODUCT`, compact state/rollback, token-only GPU argmax, reduced draft head, selective MXFP4 prefill streaming + lookahead prestaging, split-join cache-fill sync, overlay repo structure, and `Q8_0-MXFP4` + `1.80 GiB` MTP-2 weights.
-- **[`meta-models/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)** — official Muse Glimmer 1.5 30B INT4-Q4_K, DFlash2 draft, and multimodal projector weights from Meta.
+- **[`V3sr/chonk.cpp`](https://github.com/V3sr/chonk.cpp)** (ref `18c72893f4c44b520a93840b260b1ea29c7e1ce7`) — source design for fused `GATED_DELTA_PRODUCT`, compact state/rollback, token-only GPU argmax, reduced draft head, selective MXFP4 prefill streaming + lookahead prestaging, split-join cache-fill sync, and overlay repo structure.
 - **[`stew675/llama.cpp`](https://github.com/stew675/llama.cpp)** (`rdna-boosts`, base `555cd5804a0364d0416b0d15779740e77474645e`) — RDNA-optimized `llama.cpp` base with keyed HIP graph caching and Flash 422B's `moe-expert-cache.cu`.
 - **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — upstream foundation, PR #35028 (NemoChonk Nano/Flash), and PR #35153 (Muse Glimmer 1.5 vision/video).
 
