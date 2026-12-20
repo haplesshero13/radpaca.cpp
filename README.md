@@ -10,12 +10,12 @@ Making **Mistral NemoChonk** and **Meta's Muse Glimmer 1.5** run fast on AMD ROC
 
 Headline results verified on a single **Radeon AI PRO R9700 (32 GiB VRAM)**:
 
-- **NemoChonk Nano 95B (`Q8_0-MXFP4`, `262K` ctx, `1.80 GiB` MTP-2 draft):**
+- **NemoChonk Nano 95B (`Q8_0-MXFP4`, tested at `262K` ctx, `1.80 GiB` MTP-2 draft):**
   - **Decode:** **`37.7–39.4 t/s`** (`39.36 t/s` greedy code, `37.66 t/s` sampled code, `37.83 t/s` 4K RAG synthesis) — **`~+33–39%`** over stock `rdna-boosts` with the `3.53 GiB` draft (`28.25 t/s`), and **`+5.5–8.7%`** over `rdna-boosts`'s cache engine even with the same slim draft.
   - **Prefill (4,118-tok RAG prompt):** **`857.3 t/s`** — **`+16.5%`** over `rdna-boosts`'s cache engine (`736.0 t/s`), and **`+85.8%`** over unstreamed upstream MoE cache (`461.3 t/s`) via selective MXFP4 prefill streaming + lookahead prestaging.
   - **Exact parity:** `3/3` byte-for-byte identical greedy outputs (`content` + `reasoning`), `93.6%` MoE cache hit rate, `1.44 GiB` free VRAM headroom.
 - **NemoChonk Flash 422B (`IQ2_XXS`):** kept 100% untouched on `rdna-boosts`'s bounded `moe-expert-cache.cu` arena (`0`-diff invariant enforced; `17.48 t/s` verified on R9700).
-- **Muse Glimmer 1.5 30B (`INT4-Q4_K` + DFlash2 + vision/video):** brings Meta's official GGUF onto `rdna-boosts` with `512K` context, DFlash2 speculative decoding, and multimodal vision/video support (`#35153`).
+- **Muse Glimmer 1.5 30B (`INT4-Q4_K` + DFlash2 + vision/video):** brings Meta's official GGUF onto `rdna-boosts` with DFlash2 speculative decoding and multimodal vision/video support (`#35153`), tested at `512K` context on `32 GiB` VRAM (all three models support up to `1M` context with more memory).
 
 ## How to Use This
 
