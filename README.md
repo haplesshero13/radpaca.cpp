@@ -168,6 +168,11 @@ Patches are split into two ordered series in [`patches/`](patches/) and indexed 
 - **[`stew675/llama.cpp`](https://github.com/stew675/llama.cpp)** (`rdna-boosts`, base `555cd5804a0364d0416b0d15779740e77474645e`) — RDNA-optimized `llama.cpp` base with keyed HIP graph caching and Flash 422B's `moe-expert-cache.cu`.
 - **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — upstream foundation, PR #35028 (NemoChonk Nano/Flash), and PR #35153 (Muse Glimmer 1.5 vision/video).
 
+## Known Issues / Upgrade Checklist
+
+- **NemoChonk Flash 422B multi-ubatch prefill (`> 512` new tokens):** Verified single-ubatch prompts (`<= 512` new tokens) are exact, while multi-ubatch prompts (`699` / `1,718` new tokens with `-b 2048 -ub 512`) currently drop token chunks across ubatch boundaries on Flash 422B (NemoChonk Nano 95B passed `4,118`-token multi-ubatch greedy parity `3/3`). Recheck after isolating `LLAMA_NEMOCHONK_GDP3=compact` vs. `b > ub` and on future `rdna-boosts` rebases.
+- **Flash 422B `mmproj` dtype:** Use `ggml-org`'s `Q8_0` `mmproj` (`v.token_embd.img_break = F32`); `BF16` projectors with `BF16` `img_break` hit `GGML_ASSERT(a->type == b->type)` in `pixtral.cpp` `ggml_concat`.
+
 ## Verification
 
 ```bash
