@@ -4,7 +4,7 @@
   "base_sha": "555cd5804a0364d0416b0d15779740e77474645e",
   "chonk_reference_repo": "https://github.com/V3sr/chonk.cpp",
   "chonk_reference_sha": "18c72893f4c44b520a93840b1ea29c7e1ce7",
-  "verified_tree_sha": "ef7a2a7f8cc560b99e4b9226590b6cc00c9acd66",
+  "verified_tree_sha": "511e81283edb51eaa0b87902cf9d5c29a43400e3",
   "bringup": [
     {
       "path": "patches/bringup/0001-nemochonk-nano-flash-support.patch",
@@ -105,6 +105,13 @@
       "sha256": "40e1f697559e61187f19259efe5549d0f0ee7f0aac5299e1de88d38b2b275d87",
       "category": "prefill-and-tuning",
       "summary": "Port max-in-graph=32, JSON stats, NT fill, verify bucketing, and between_passes broadening"
+    },
+    {
+      "path": "patches/steals/0011-hip-fix-rocblas-gemm-ex-col-truncation-and-hc-f32.patch",
+      "source_sha": "511e81283edb51eaa0b87902cf9d5c29a43400e3",
+      "sha256": "d6c2d62bdc949ef2081da4d0d42b5c996392e19ac216f3a6b29d2d00aaf61daf",
+      "category": "core-hip",
+      "summary": "Guard ROCm 10.2 rocblas_gemm_ex >= 2^20 cols and keep NemoChonk HC residual mixing in F32"
     }
   ]
 }

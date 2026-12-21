@@ -1,0 +1,58 @@
+From 511e81283edb51eaa0b87902cf9d5c29a43400e3 Mon Sep 17 00:00:00 2001
+From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:34:04 +0000
+Subject: [PATCH] fix(hip): guard rocblas_gemm_ex >= 2^20 cols and keep
+ NemoChonk HC mix in F32
+
+---
+ ggml/src/ggml-cuda/mm.cu | 8 ++++++++
+ src/models/nemochonk.cpp | 9 ++++++++-
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index ff12c942..be9686c0 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -545,6 +545,14 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+     } else if (prec == GGML_PREC_F32) {
+         compute_type = GGML_TYPE_F32;
+     }
++#if defined(GGML_USE_HIP)
++    // ROCm 10.2 Tensile rocblas_gemm_ex under ROCBLAS_USE_HIPBLASLT=0 silently zeroes
++    // output columns >= 2^21 for F16/BF16 while returning rocblas_status_success.
++    // Promoting large-N GEMMs (>= 2^20 columns) to F32 routes to rocblas_sgemm.
++    if (compute_type != GGML_TYPE_F32 && src1->ne[1] >= (1LL << 20)) {
++        compute_type = GGML_TYPE_F32;
++    }
++#endif
+ 
+     // Parse GGML_CUDA_CUBLAS_COMPUTE_TYPE once: this runs for every cuBLAS matmul, and getenv() is
+     // expensive on Windows (whose getenv returns a pointer that must not be retained across calls).
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index b0a58d13..a2029944 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -242,12 +242,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+         auto * sum = build_lora_mm(weights, streams);
++        ggml_prec_set_acc(sum, GGML_PREC_F32);
+         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+     };
+     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
+         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
+-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
++        // Keep Hyper-Connection residual mixing in F32 regardless of hc_*_mix storage dtype,
++        // avoiding redundant F32->F16 conversions of the flattened [n_stream, n_embd*n_tokens] streams.
++        auto * mixed = build_lora_mm(mix, streams);
++        auto * added = build_lora_mm(w, u);
++        ggml_prec_set_acc(mixed, GGML_PREC_F32);
++        ggml_prec_set_acc(added, GGML_PREC_F32);
++        streams = ggml_add(ctx0, mixed, added);
+     };
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-- 
+2.53.0
+

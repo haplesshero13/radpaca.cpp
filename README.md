@@ -2,7 +2,7 @@
 
 A standalone **patch-overlay repository** bringing verified **Mistral NemoChonk** + [`V3sr/chonk.cpp`](https://github.com/V3sr/chonk.cpp) performance ports and **Meta's Muse Glimmer 1.5** (`meta-models`) to [`stew675/llama.cpp`](https://github.com/stew675/llama.cpp) (`rdna-boosts`) on AMD RDNA 4 / ROCm (`gfx1201`).
 
-Instead of maintaining a full forked `llama.cpp` tree, `radpaca.cpp` applies 14 atomic, checksum-verified patches directly on top of `rdna-boosts`—modeled directly on `V3sr/chonk.cpp`.
+Instead of maintaining a full forked `llama.cpp` tree, `radpaca.cpp` applies 15 atomic, checksum-verified patches directly on top of `rdna-boosts`—modeled directly on `V3sr/chonk.cpp`.
 
 ## What Is This For?
 
@@ -26,7 +26,7 @@ git clone https://github.com/haplesshero13/radpaca.cpp.git
 cd radpaca.cpp
 
 # Fetches stew675/llama.cpp at the pinned base SHA, verifies SHA-256 checksums,
-# applies all 14 patches, and builds with Ninja + ROCm
+# applies all 15 patches, and builds with Ninja + ROCm
 ./scripts/build_linux_rocm.sh --amdgpu-targets gfx1201
 ```
 
@@ -122,15 +122,15 @@ Patches are split into two ordered series in [`patches/`](patches/) and indexed 
 | Series | Count | Range | Purpose |
 |---|---:|---|---|
 | `patches/bringup/` | 4 | `555cd580..b1360037` | NemoChonk Nano/Flash (#35028), Muse Glimmer 1.5 vision/video (#35153), `LLAMA_UPCAST_BF16_1D` + combined MTP loading, draft-only MTP detection |
-| `patches/steals/` | 10 | `b1360037..ef7a2a7f` | HIP/ROCm performance ports from `chonk.cpp` + wave32 upstream MoE cache opt-in |
+| `patches/steals/` | 11 | `b1360037..511e8128` | HIP/ROCm performance ports from `chonk.cpp`, wave32 upstream MoE cache opt-in, and ROCm 10.2 `rocblas_gemm_ex` large-N guard |
 
-- **`--all`** (default): applies `patches/bringup/` then `patches/steals/` onto base `555cd5804a0364d0416b0d15779740e77474645e`, producing a tree **byte-for-byte identical** to the verified build (`ef7a2a7f8cc560b99e4b9226590b6cc00c9acd66`).
+- **`--all`** (default): applies `patches/bringup/` then `patches/steals/` onto base `555cd5804a0364d0416b0d15779740e77474645e`, producing a tree **byte-for-byte identical** to the verified build (`511e81283edb51eaa0b87902cf9d5c29a43400e3`).
 - **`--steals-only`**: applies only `patches/steals/`, ready for when `stew675/llama.cpp` lands its rebased `rdna-boosts` branch containing NemoChonk bringup.
 
 ### What Was Ported vs. Explicitly Skipped
 
 **Ported:**
-- **Core HIP & Speculative Decoding:** `float2` staging for non-F16/E4M3 lightning-indexer keys; fused `GATED_DELTA_PRODUCT` + compact state + rollback (`HIP`); token-only GPU argmax for draft & greedy target; `nemochonk.draft_output_vocab_map` reduced draft head.
+- **Core HIP & Speculative Decoding:** `float2` staging for non-F16/E4M3 lightning-indexer keys; fused `GATED_DELTA_PRODUCT` + compact state + rollback (`HIP`); token-only GPU argmax for draft & greedy target; `nemochonk.draft_output_vocab_map` reduced draft head; ROCm 10.2 `rocblas_gemm_ex` `>= 2^20` column-truncation F32 guard (`mm.cu`) + NemoChonk Hyper-Connection residual mixing in F32 (`nemochonk.cpp`).
 - **Wave32 Upstream MoE Cache:** `GGML_CUDA_INTERNAL_CACHE_OPS` on HIP wave32 + opt-in `--upstream-moe-cache`; `after_lookup` MoE prefetch overlap + `cache_fill` early ballot.
 - **Prefill Streaming, Sync & Telemetry:** `get_value_from_env` negation-guard fix; selective MXFP4 prefill streaming + lookahead prestaging; per-bank split-join `cache_fill` sync; `max-in-graph=32`, JSON `MOE_CACHE_STATS`, NT fill, speculative verify bucketing, and `between_passes` broadening.
 
@@ -170,7 +170,6 @@ Patches are split into two ordered series in [`patches/`](patches/) and indexed 
 
 ## Known Issues / Upgrade Checklist
 
-- **NemoChonk Flash 422B multi-ubatch prefill (`> 512` new tokens):** Verified single-ubatch prompts (`<= 512` new tokens) are exact, while multi-ubatch prompts (`699` / `1,718` new tokens with `-b 2048 -ub 512`) currently drop token chunks across ubatch boundaries on Flash 422B (NemoChonk Nano 95B passed `4,118`-token multi-ubatch greedy parity `3/3`). Recheck after isolating `LLAMA_NEMOCHONK_GDP3=compact` vs. `b > ub` and on future `rdna-boosts` rebases.
 - **Flash 422B `mmproj` dtype:** Use `ggml-org`'s `Q8_0` `mmproj` (`v.token_embd.img_break = F32`); `BF16` projectors with `BF16` `img_break` hit `GGML_ASSERT(a->type == b->type)` in `pixtral.cpp` `ggml_concat`.
 
 ## Verification

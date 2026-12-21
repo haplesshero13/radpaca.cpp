@@ -55,9 +55,9 @@ class TestPatchOverlay(unittest.TestCase):
         self.assertEqual(manifest["base_sha"], "555cd5804a0364d0416b0d15779740e77474645e")
         self.assertEqual(manifest["chonk_reference_repo"], "https://github.com/V3sr/chonk.cpp")
         self.assertEqual(manifest["chonk_reference_sha"], "18c72893f4c44b520a93840b1ea29c7e1ce7")
-        self.assertEqual(manifest["verified_tree_sha"], "ef7a2a7f8cc560b99e4b9226590b6cc00c9acd66")
+        self.assertEqual(manifest["verified_tree_sha"], "511e81283edb51eaa0b87902cf9d5c29a43400e3")
         self.assertEqual(len(manifest["bringup"]), 4)
-        self.assertEqual(len(manifest["steals"]), 10)
+        self.assertEqual(len(manifest["steals"]), 11)
 
         expected = {e["path"] for e in manifest["bringup"] + manifest["steals"]}
         actual = set()

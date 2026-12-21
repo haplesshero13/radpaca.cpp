@@ -12,3 +12,4 @@ e49b5d01a3d2f05c7a5642499219ae46e12f30ca20df1c65dd381440e3ce9c29  patches/steals
 854d58b7b5c80a94d98c3fc923dd2279562988045db05a3321e1fc7a7137f56c  patches/steals/0008-hip-selective-mxfp4-prefill-streaming-lookahead.patch
 4dd37479965acf3516e2d12f731ef90142a42b1009157d371b858ca5c8a147fc  patches/steals/0009-hip-split-join-cache-fill-sync.patch
 40e1f697559e61187f19259efe5549d0f0ee7f0aac5299e1de88d38b2b275d87  patches/steals/0010-hip-max-in-graph32-stats-nt-fill-broadening.patch
+d6c2d62bdc949ef2081da4d0d42b5c996392e19ac216f3a6b29d2d00aaf61daf  patches/steals/0011-hip-fix-rocblas-gemm-ex-col-truncation-and-hc-f32.patch
