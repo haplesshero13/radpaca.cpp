@@ -1,8 +1,8 @@
-From 895bc41a1aab7247094726957f906542c7279ef5 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:53:13 +0000
-Subject: [PATCH] perf(nemochonk): port selective MXFP4 prefill streaming and
- lookahead prestaging for HIP
+Subject: [PATCH 09/15] perf(nemochonk): port selective MXFP4 prefill streaming
+ and lookahead prestaging for HIP
 
 ---
  ggml/include/ggml-cuda.h           |  26 +
@@ -16,7 +16,7 @@ Subject: [PATCH] perf(nemochonk): port selective MXFP4 prefill streaming and
  8 files changed, 1177 insertions(+), 33 deletions(-)
 
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
-index fa67269d2828619a6d9ad179a9988cb4c99b388b..3280a7761f27ef9b2d1ede7d2d200c87d2d84f66 100644
+index fa67269d..3280a776 100644
 --- a/ggml/include/ggml-cuda.h
 +++ b/ggml/include/ggml-cuda.h
 @@ -19,6 +19,32 @@ extern "C" {
@@ -53,7 +53,7 @@ index fa67269d2828619a6d9ad179a9988cb4c99b388b..3280a7761f27ef9b2d1ede7d2d200c87
  GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
  
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 39218c21734400c1c802b16e939612506b6a1a87..d6547bf86f38d3c92597dce2804cda8f1a9f4445 100644
+index 39218c21..d6547bf8 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -9,6 +9,7 @@
@@ -194,7 +194,7 @@ index 39218c21734400c1c802b16e939612506b6a1a87..d6547bf86f38d3c92597dce2804cda8f
      GGML_ASSERT(sched);
      sched->callback_eval = callback;
 diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
-index 948966fe46990be87d342311b829f160b96b0261..f81f90c4a56c3c5cc0392a2c4e57cdd12605e102 100644
+index 948966fe..f81f90c4 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cu
 +++ b/ggml/src/ggml-cuda/internal-ops.cu
 @@ -15,6 +15,200 @@
@@ -399,13 +399,13 @@ index 948966fe46990be87d342311b829f160b96b0261..f81f90c4a56c3c5cc0392a2c4e57cdd1
  
  // dst = a*x + y
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 6cd397cfffa4d91135cdaf00315f10dfb5bcb505..4ab288bb19bb27513fabd23d81bf90f2e724baf0 100644
+index fde52347..48ec5fff 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1949,7 +1949,12 @@ void llama_context::sched_reserve() {
-     // only the main decoder uses the borrowed layers
+@@ -2016,7 +2016,12 @@ void llama_context::sched_reserve() {
+     // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
      std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
-     if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && !cparams.training) {
+     if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
 -        borrow_need = moe_cache_borrow_reserve(mctx.get());
 +        const char * borrow = getenv("LLAMA_MOE_CACHE_BORROW");
 +        if (borrow && strcmp(borrow, "0") == 0) {
@@ -416,7 +416,7 @@ index 6cd397cfffa4d91135cdaf00315f10dfb5bcb505..4ab288bb19bb27513fabd23d81bf90f2
      }
  
      // reserve worst-case graph
-@@ -3216,7 +3221,7 @@ bool llama_context::set_adapter_cvec(
+@@ -3299,7 +3304,7 @@ bool llama_context::set_adapter_cvec(
      // one), so 512 MiB is comfortably below anything worth reclaiming.
      static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
  
@@ -425,7 +425,7 @@ index 6cd397cfffa4d91135cdaf00315f10dfb5bcb505..4ab288bb19bb27513fabd23d81bf90f2
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
          ret = GGML_STATUS_FAILED;
-@@ -3516,6 +3521,15 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3599,6 +3604,15 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
  
      // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
      llm_graph_result * & act = (lane == 0) ? gf_res_prev_active : gf_res_prev_active_lane;
@@ -441,7 +441,7 @@ index 6cd397cfffa4d91135cdaf00315f10dfb5bcb505..4ab288bb19bb27513fabd23d81bf90f2
      // Under pipeline parallelism (-sm layer, n_copies = 4), reusing the previous graph keeps
      // sched->cur_copy pinned to one slot and forces the full ggml_backend_sched_synchronize()
      // below, serializing all pipeline stages.  Because kv-cache bucketing keeps n_kv constant
-@@ -3563,6 +3577,22 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3646,6 +3660,22 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              gf = nullptr;
          }
  
@@ -464,7 +464,7 @@ index 6cd397cfffa4d91135cdaf00315f10dfb5bcb505..4ab288bb19bb27513fabd23d81bf90f2
          //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
  
          if (!gf) {
-@@ -3571,36 +3601,38 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3654,36 +3684,38 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -528,7 +528,7 @@ index 6cd397cfffa4d91135cdaf00315f10dfb5bcb505..4ab288bb19bb27513fabd23d81bf90f2
      }
  
      // set the input data for the input tensors
-@@ -3626,14 +3658,33 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3719,14 +3751,33 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
  }
  
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -565,10 +565,10 @@ index 6cd397cfffa4d91135cdaf00315f10dfb5bcb505..4ab288bb19bb27513fabd23d81bf90f2
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
          ret = status;
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 5352ad7fa47f2a7c263e9589477916f31ddf31d8..0545f6bbb203f4ab7533e09b59f2979acd928366 100644
+index 9231bda3..2120adc7 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -181,7 +181,8 @@ struct llama_context {
+@@ -183,7 +183,8 @@ struct llama_context {
                      llm_graph_type   gtype,
              llama_memory_context_i * mctx,
                         ggml_status & ret,
@@ -579,10 +579,10 @@ index 5352ad7fa47f2a7c263e9589477916f31ddf31d8..0545f6bbb203f4ab7533e09b59f2979a
      int encode(const llama_batch_ext & batch_inp);
      int decode(const llama_batch_ext & batch_inp);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1d99a994d1fd6861aa44696e881feea31d2aad96..c684117cb2b6f0bfa94c809667ddb5f7d5d9b644 100644
+index f7ffc97a..fa6a33b5 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2101,9 +2101,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2098,9 +2098,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
      ggml_tensor * x_s = get_input_scale(w);
      // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
@@ -596,7 +596,7 @@ index 1d99a994d1fd6861aa44696e881feea31d2aad96..c684117cb2b6f0bfa94c809667ddb5f7
              w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
              x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index b2ddc12a2c7067d0ca702be293009166905e6033..57a1d626c7af339e32a817e6fd845be189cd8891 100644
+index 4dedf5a8..613312d7 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -8,6 +8,10 @@
@@ -639,7 +639,7 @@ index b2ddc12a2c7067d0ca702be293009166905e6033..57a1d626c7af339e32a817e6fd845be1
      // move slot s to the most recently used end of list c
      void move(int32_t s, int c) {
          const int from = list_of[s];
-@@ -1084,6 +1110,129 @@ struct llama_moe_cache::impl {
+@@ -1087,6 +1113,129 @@ struct llama_moe_cache::impl {
          llama_moe_cache_scales scales;
      };
  
@@ -769,7 +769,7 @@ index b2ddc12a2c7067d0ca702be293009166905e6033..57a1d626c7af339e32a817e6fd845be1
      struct stats {
          size_t hits   = 0;
          size_t misses = 0;
-@@ -1709,6 +1858,12 @@ struct llama_moe_cache::impl {
+@@ -1713,6 +1862,12 @@ struct llama_moe_cache::impl {
      }
  
      ~impl() {
@@ -782,7 +782,7 @@ index b2ddc12a2c7067d0ca702be293009166905e6033..57a1d626c7af339e32a817e6fd845be1
          // the device is done after the downloads, also with the calls of serve()
          for (group & g : groups) {
              download(g);
-@@ -2869,6 +3024,13 @@ struct llama_moe_cache::impl {
+@@ -2892,6 +3047,13 @@ struct llama_moe_cache::impl {
          if (stats_copy.hits > 0) {
              LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
          }
@@ -796,7 +796,7 @@ index b2ddc12a2c7067d0ca702be293009166905e6033..57a1d626c7af339e32a817e6fd845be1
          if (reader) {
              LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
          }
-@@ -2924,11 +3086,636 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
+@@ -2947,11 +3109,636 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
      ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
  }
  
@@ -1433,7 +1433,7 @@ index b2ddc12a2c7067d0ca702be293009166905e6033..57a1d626c7af339e32a817e6fd845be1
      return pimpl->prefetch && ig >= 0 && pimpl->lookup_in_graph(g, ig);
  }
  
-@@ -2966,6 +3753,29 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2989,6 +3776,29 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
      ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
      if (slot_map == nullptr) {
@@ -1464,7 +1464,7 @@ index b2ddc12a2c7067d0ca702be293009166905e6033..57a1d626c7af339e32a817e6fd845be1
      }
      for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
 diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
-index 0bb5f6fdc014a050301ea344e5b267e543a747f4..75088000d15d42a65f4b426240ebf149270c08e6 100644
+index 7d80cfcf..a36b6633 100644
 --- a/src/llama-moe-cache.h
 +++ b/src/llama-moe-cache.h
 @@ -108,6 +108,14 @@ public:
@@ -1482,6 +1482,3 @@ index 0bb5f6fdc014a050301ea344e5b267e543a747f4..75088000d15d42a65f4b426240ebf149
      // the largest ubatch that copies no host experts to a device, 0 if none
      uint32_t borrow_n_tokens() const;
  
--- 
-2.53.0
-

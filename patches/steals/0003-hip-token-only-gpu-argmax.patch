@@ -1,9 +1,11 @@
-From b971d698a77f6b2aad404f894d8d598b9a14c478 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 15:15:32 +0000
-Subject: [PATCH] perf(speculative): port token-only GPU argmax for draft and
+Date: Mon, 21 Dec 2026 16:12:02 +0000
+Subject: [PATCH 04/15] feat(hip): port token-only GPU argmax for draft and
  greedy target
 
+Ported from radpaca.cpp steals/0003 (b971d698). Rebased argmax.cu onto
+strided rowx[col * s00] indexing from rdna-boosts r581.
 ---
  common/sampling.cpp                 |  60 ++++++++++++
  common/sampling.h                   |   6 ++
@@ -20,7 +22,7 @@ Subject: [PATCH] perf(speculative): port token-only GPU argmax for draft and
  create mode 100644 tests/test-target-greedy-argmax.cpp
 
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index f29693d653c14b881c805cd227372e69b5ed3779..e8707660836153ba55185c8f47a58e29c667c491 100644
+index f29693d6..e8707660 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -1026,6 +1026,55 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
@@ -98,7 +100,7 @@ index f29693d653c14b881c805cd227372e69b5ed3779..e8707660836153ba55185c8f47a58e29
          // S2: the fast path only where the chain is the first thing to touch the logits
          const bool allow_fast = !(grammar_first && grammar_should_apply(gsmpl)) &&
 diff --git a/common/sampling.h b/common/sampling.h
-index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..4c7bf34e709d582459adaf98a09dbe07c5113d73 100644
+index f19bd27c..4c7bf34e 100644
 --- a/common/sampling.h
 +++ b/common/sampling.h
 @@ -55,6 +55,12 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
@@ -115,7 +117,7 @@ index f19bd27c40f8b41de21d409caaa9e343a1eb7d5b..4c7bf34e709d582459adaf98a09dbe07
  //
  // - set logits
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index bd914993ce72d74fee813f4df30eb70b6de43d91..31d3cd0eb0808265207d7ddc2495ab0cb97c6ca0 100644
+index 3d598a32..48a2001c 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -18,6 +18,7 @@
@@ -126,7 +128,7 @@ index bd914993ce72d74fee813f4df30eb70b6de43d91..31d3cd0eb0808265207d7ddc2495ab0c
  #include <fstream>
  #include <iomanip>
  #include <map>
-@@ -2220,6 +2221,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2225,6 +2226,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      // backend sampler chain per seq, attached to ctx_dft
      std::vector<llama_sampler *> backend_chains;
  
@@ -135,7 +137,7 @@ index bd914993ce72d74fee813f4df30eb70b6de43d91..31d3cd0eb0808265207d7ddc2495ab0c
      int32_t n_embd = 0;
  
      // One MTP draft driver, three modes (set once in the ctor):
-@@ -2373,8 +2376,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2378,8 +2381,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
          // offload draft sampling to the backend
          backend_chains.assign(n_seq, nullptr);
@@ -157,7 +159,7 @@ index bd914993ce72d74fee813f4df30eb70b6de43d91..31d3cd0eb0808265207d7ddc2495ab0c
                  llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                  llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
  
-@@ -2941,28 +2957,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2946,28 +2962,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
                  auto * smpl = smpls[seq_id].get();
  
@@ -210,21 +212,21 @@ index bd914993ce72d74fee813f4df30eb70b6de43d91..31d3cd0eb0808265207d7ddc2495ab0c
  
                  auto & dp = dparams.at(seq_id);
 diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
-index 19c2ff879cd885d888cbea10e7dbd6113507dec1..1bacb6bb09beff8ad5800084e04357442fdb40e8 100644
+index 65cd7b81..d0a122fb 100644
 --- a/ggml/src/ggml-cuda/argmax.cu
 +++ b/ggml/src/ggml-cuda/argmax.cu
-@@ -14,7 +14,9 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
-     const float * rowx = x + row * ncols;
+@@ -16,7 +16,9 @@ static __global__ void argmax_f32(
+     const float * rowx = x + row * s01;
  
      for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
--        const float val = rowx[col];
+-        const float val = rowx[col * s00];
 +        // CPU greedy starts at column zero. A leading NaN therefore wins.
-+        const float xcol = rowx[col];
++        const float xcol = rowx[col * s00];
 +        const float val = col == 0 && isnan(xcol) ? INFINITY : xcol;
          if (val > maxval || (argmax < 0 && val == maxval)) {
              maxval = val;
              argmax = col;
-@@ -25,7 +27,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
+@@ -27,7 +29,7 @@ static __global__ void argmax_f32(
      for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
          const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
          const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
@@ -233,7 +235,7 @@ index 19c2ff879cd885d888cbea10e7dbd6113507dec1..1bacb6bb09beff8ad5800084e0435744
              maxval = val;
              argmax = col;
          }
-@@ -54,7 +56,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
+@@ -56,7 +58,7 @@ static __global__ void argmax_f32(
              for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
                  const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
                  const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
@@ -243,7 +245,7 @@ index 19c2ff879cd885d888cbea10e7dbd6113507dec1..1bacb6bb09beff8ad5800084e0435744
                      argmax = col;
                  }
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index e49d363a7768f930ab4afaf9b621d07b865ac325..44cb085e1dc04a3d43f118fffc95abce38985299 100644
+index a9dd99e9..69785038 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -17,6 +17,14 @@
@@ -262,7 +264,7 @@ index e49d363a7768f930ab4afaf9b621d07b865ac325..44cb085e1dc04a3d43f118fffc95abce
  LLAMA_API std::vector<llm_arch> llama_arch_all();
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index f3e7650c1ae2a0576507a114ccd1060fc7247c55..b610a59a4d4a2b147a0926a1eb64711f9cd03b3f 100644
+index bc3685bd..9151bb6d 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -2,6 +2,7 @@
@@ -273,7 +275,7 @@ index f3e7650c1ae2a0576507a114ccd1060fc7247c55..b610a59a4d4a2b147a0926a1eb64711f
  #include "llama-hparams.h"
  #include "llama-impl.h"
  #include "llama-mmap.h"
-@@ -4611,6 +4612,46 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -4124,6 +4125,46 @@ llama_model::memory_layers llama_model::get_memory_layers_trunk() const {
      return res;
  }
  
@@ -321,7 +323,7 @@ index f3e7650c1ae2a0576507a114ccd1060fc7247c55..b610a59a4d4a2b147a0926a1eb64711f
      std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
  
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index f6b16cc9f1befd4c88ec831aa2d3af1fbdf4d4ee..7f0bf18dfbc775c66fabd77573bc674ad36bd125 100644
+index f6b16cc9..7f0bf18d 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
 @@ -807,6 +807,11 @@ static void llama_sampler_chain_backend_apply(
@@ -337,7 +339,7 @@ index f6b16cc9f1befd4c88ec831aa2d3af1fbdf4d4ee..7f0bf18dfbc775c66fabd77573bc674a
  
  static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
 diff --git a/src/llama-sampler.h b/src/llama-sampler.h
-index e5db2982bd3e01d6823b09e9c3d3e059911526fe..78952e1dbf60fc7924d88275b89a1e2df277b4ae 100644
+index e5db2982..78952e1d 100644
 --- a/src/llama-sampler.h
 +++ b/src/llama-sampler.h
 @@ -33,6 +33,8 @@ struct llama_sampler_chain {
@@ -350,7 +352,7 @@ index e5db2982bd3e01d6823b09e9c3d3e059911526fe..78952e1dbf60fc7924d88275b89a1e2d
  
  uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 35789c6e2cc35ade3d2900e7433e46ae02d2e203..e2c95b8efdcbe296d024ac343b5ca91dedaefc37 100644
+index 153ed300..3827f65d 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -169,6 +169,9 @@ if (LLAMA_LLGUIDANCE)
@@ -365,7 +367,7 @@ index 35789c6e2cc35ade3d2900e7433e46ae02d2e203..e2c95b8efdcbe296d024ac343b5ca91d
      test-llama-context.cpp
 diff --git a/tests/test-target-greedy-argmax.cpp b/tests/test-target-greedy-argmax.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1039444b3b84add1a218052b9508c650483afac1
+index 00000000..1039444b
 --- /dev/null
 +++ b/tests/test-target-greedy-argmax.cpp
 @@ -0,0 +1,143 @@
@@ -513,7 +515,7 @@ index 0000000000000000000000000000000000000000..1039444b3b84add1a218052b9508c650
 +    return failures ? 1 : 0;
 +}
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a80febfaf38e6707fd24dfafcff41898fab8b5e3..051b7d728cc2bfe02d94f4a972e9c9bc3b7baf3c 100644
+index ef55e9bd..5a85120a 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -27,6 +27,8 @@
@@ -525,7 +527,7 @@ index a80febfaf38e6707fd24dfafcff41898fab8b5e3..051b7d728cc2bfe02d94f4a972e9c9bc
  #include <cinttypes>
  #include <deque>
  #include <exception>
-@@ -274,6 +276,11 @@ struct server_slot {
+@@ -283,6 +285,11 @@ struct server_slot {
      llama_context * ctx_tgt = nullptr;
      llama_context * ctx_dft = nullptr;
  
@@ -537,7 +539,7 @@ index a80febfaf38e6707fd24dfafcff41898fab8b5e3..051b7d728cc2bfe02d94f4a972e9c9bc
      common_memory mem;
  
      // multimodal
-@@ -484,7 +491,9 @@ struct server_slot {
+@@ -521,7 +528,9 @@ struct server_slot {
  
          n_predict_max = -1;
  
@@ -548,7 +550,7 @@ index a80febfaf38e6707fd24dfafcff41898fab8b5e3..051b7d728cc2bfe02d94f4a972e9c9bc
  
          // clear alora start
          alora_invocation_start = -1;
-@@ -2997,8 +3006,35 @@ private:
+@@ -3225,8 +3234,35 @@ private:
              // TODO: check verify if this actually works with TTS
              use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
  
@@ -585,7 +587,7 @@ index a80febfaf38e6707fd24dfafcff41898fab8b5e3..051b7d728cc2bfe02d94f4a972e9c9bc
                  llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
              } else {
                  llama_set_sampler(ctx_tgt, slot.id, nullptr);
-@@ -3015,6 +3051,11 @@ private:
+@@ -3243,6 +3279,11 @@ private:
              }
          } else {
              slot.smpl.reset();
@@ -597,6 +599,3 @@ index a80febfaf38e6707fd24dfafcff41898fab8b5e3..051b7d728cc2bfe02d94f4a972e9c9bc
          }
  
          // the per-request limit takes priority over the global one
--- 
-2.53.0
-

@@ -7,7 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SRC="./llama_src"
 BUILD_DIR=""
 REPO_URL="https://github.com/stew675/llama.cpp.git"
-BASE_SHA="555cd5804a0364d0416b0d15779740e77474645e"
+BASE_SHA="8fbfd9baaaae2461f36f7cfd7f5c9d454c668f5c"
 STEALS_ONLY=0
 NO_FETCH=0
 NO_PATCH=0
@@ -33,7 +33,7 @@ Options:
   --src DIR              Source checkout directory (default: ./llama_src)
   --build-dir DIR        CMake build directory (default: <src>/build-rocm)
   --repo URL             Upstream git repository URL
-  --base-sha SHA         Base commit SHA to checkout (default: 555cd580...)
+  --base-sha SHA         Base commit SHA to checkout (default: 8fbfd9ba...)
   --steals-only          Apply only patches/steals/ (for rebased rdna-boosts)
   --no-fetch             Do not clone or fetch from --repo
   --no-patch             Skip applying radpaca.cpp patches

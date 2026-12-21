@@ -52,12 +52,12 @@ class TestPatchOverlay(unittest.TestCase):
         manifest = self._load_manifest()
         self.assertEqual(manifest["base_repo"], "https://github.com/stew675/llama.cpp.git")
         self.assertEqual(manifest["base_branch"], "rdna-boosts")
-        self.assertEqual(manifest["base_sha"], "555cd5804a0364d0416b0d15779740e77474645e")
+        self.assertEqual(manifest["base_sha"], "8fbfd9baaaae2461f36f7cfd7f5c9d454c668f5c")
         self.assertEqual(manifest["chonk_reference_repo"], "https://github.com/V3sr/chonk.cpp")
-        self.assertEqual(manifest["chonk_reference_sha"], "18c72893f4c44b520a93840b1ea29c7e1ce7")
-        self.assertEqual(manifest["verified_tree_sha"], "511e81283edb51eaa0b87902cf9d5c29a43400e3")
-        self.assertEqual(len(manifest["bringup"]), 4)
-        self.assertEqual(len(manifest["steals"]), 11)
+        self.assertEqual(manifest["chonk_reference_sha"], "add252e96692b4e4f2159255b27bdae42f1f0229")
+        self.assertEqual(manifest["verified_tree_sha"], "0540a4478042e58afd1612c17b5d3b19d9fc708c")
+        self.assertEqual(len(manifest["bringup"]), 1)
+        self.assertEqual(len(manifest["steals"]), 14)
 
         expected = {e["path"] for e in manifest["bringup"] + manifest["steals"]}
         actual = set()
@@ -143,7 +143,7 @@ class TestPatchOverlay(unittest.TestCase):
     def test_receipt_json_metrics(self) -> None:
         with RECEIPT_PATH.open("r", encoding="utf-8") as f:
             data = json.load(f)
-        self.assertEqual(data["verified_tree_sha"], "ef7a2a7f8cc560b99e4b9226590b6cc00c9acd66")
+        self.assertEqual(data["verified_tree_sha"], "0540a4478042e58afd1612c17b5d3b19d9fc708c")
         self.assertEqual(data["software"]["moe_expert_cache_cu_diff_bytes"], 0)
         self.assertIn("core_hip_rdna_cache_19600", data["stage_comparison"])
         self.assertIn("upstream_moe_cache_20200", data["stage_comparison"])

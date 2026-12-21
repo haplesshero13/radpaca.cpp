@@ -1,8 +1,8 @@
-From 4b101c2b00996786f0374bc665ab0943cb253ed3 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 15:08:21 +0000
-Subject: [PATCH] fix(cuda/hip): use float2 staging for non-F16/E4M3 keys in
- lightning-indexer
+Subject: [PATCH 02/15] fix(cuda/hip): use float2 staging for non-F16/E4M3 keys
+ in lightning-indexer
 
 ---
  ggml/src/ggml-cuda/lightning-indexer.cu | 46 ++++++++++++++++---------
@@ -10,10 +10,10 @@ Subject: [PATCH] fix(cuda/hip): use float2 staging for non-F16/E4M3 keys in
  2 files changed, 38 insertions(+), 18 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
-index 5ffb9f625fe0d832b704f0aa7d25bcec722cea81..a81399efcd1eae724de9c5ebccce7729510ca8c9 100644
+index 2905c211..653865f4 100644
 --- a/ggml/src/ggml-cuda/lightning-indexer.cu
 +++ b/ggml/src/ggml-cuda/lightning-indexer.cu
-@@ -334,9 +334,9 @@ static __global__ void lightning_indexer_kernel_vec(
+@@ -336,9 +336,9 @@ static __global__ void lightning_indexer_kernel_vec(
  }
  
  // one block scores a tile of K_VECS_PER_BLOCK keys against TOKENS_PER_BLOCK tokens: the keys are
@@ -25,7 +25,7 @@ index 5ffb9f625fe0d832b704f0aa7d25bcec722cea81..a81399efcd1eae724de9c5ebccce7729
  template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
  static __global__ void lightning_indexer_kernel_tile(
          const float * Q, const char * K, const float * W, const half * M, float * dst,
-@@ -365,8 +365,10 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -368,8 +368,10 @@ static __global__ void lightning_indexer_kernel_tile(
      const int start_batch = blockIdx.y * TOKENS_PER_BLOCK;
      const int i_stream    = blockIdx.z;
  
@@ -38,7 +38,7 @@ index 5ffb9f625fe0d832b704f0aa7d25bcec722cea81..a81399efcd1eae724de9c5ebccce7729
      __shared__ float2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
      __shared__ float w_shared[N_HEAD][TOKENS_PER_BLOCK];
  
-@@ -377,8 +379,8 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -380,8 +382,8 @@ static __global__ void lightning_indexer_kernel_tile(
          const int r  = i / (N_EMBD / 4);
          const int c4 = i % (N_EMBD / 4);
  
@@ -49,7 +49,7 @@ index 5ffb9f625fe0d832b704f0aa7d25bcec722cea81..a81399efcd1eae724de9c5ebccce7729
          if (start_kv + r < n_kv) {
              const char * k_row = K + (start_kv + r)*nbk2 + i_stream*nbk3;
              if constexpr (TYPE_K == GGML_TYPE_F16) {
-@@ -392,8 +394,8 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -395,8 +397,8 @@ static __global__ void lightning_indexer_kernel_tile(
                      constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
                      dequantize_k(k_row, &v, c4 * 4);
                  }
@@ -60,7 +60,7 @@ index 5ffb9f625fe0d832b704f0aa7d25bcec722cea81..a81399efcd1eae724de9c5ebccce7729
              }
          }
  
-@@ -448,7 +450,12 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -451,7 +453,12 @@ static __global__ void lightning_indexer_kernel_tile(
              float2 k_val[KEYS_PER_THREAD];
  #pragma unroll
              for (int j = 0; j < KEYS_PER_THREAD; ++j) {
@@ -74,7 +74,7 @@ index 5ffb9f625fe0d832b704f0aa7d25bcec722cea81..a81399efcd1eae724de9c5ebccce7729
              }
  #pragma unroll
              for (int h = 0; h < HEADS_PER_PASS; ++h) {
-@@ -672,20 +679,27 @@ static void ggml_cuda_lightning_indexer_generic(ggml_backend_cuda_context & ctx,
+@@ -675,20 +682,27 @@ static void ggml_cuda_lightning_indexer_generic(ggml_backend_cuda_context & ctx,
      } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
          // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
          constexpr int WARPS_PER_BLOCK = 8;
@@ -110,7 +110,7 @@ index 5ffb9f625fe0d832b704f0aa7d25bcec722cea81..a81399efcd1eae724de9c5ebccce7729
          LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
          GGML_ABORT("fatal error");
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 866c65cfce0fbd9afc0407795fc2e21be56b1e21..44dbaa0708f68781d48ee752a4a8814bb82b944c 100644
+index de7b9fa1..ce93a729 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -2,6 +2,8 @@
@@ -122,7 +122,7 @@ index 866c65cfce0fbd9afc0407795fc2e21be56b1e21..44dbaa0708f68781d48ee752a4a8814b
  void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
-@@ -323,6 +325,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
+@@ -345,6 +347,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
      const auto & l = model.layers[il];
      const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
      const auto * attn = inp->get_attn();
@@ -131,7 +131,7 @@ index 866c65cfce0fbd9afc0407795fc2e21be56b1e21..44dbaa0708f68781d48ee752a4a8814b
      const int64_t dim = hparams.indexer_head_size;
      const int64_t heads = hparams.indexer_n_head;
  
-@@ -331,7 +335,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
+@@ -353,7 +357,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
      k = ggml_reshape_3d(ctx0, k, dim, 1, n_tokens);
      ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, attn->get_k_idxs(), il));
  
@@ -142,7 +142,7 @@ index 866c65cfce0fbd9afc0407795fc2e21be56b1e21..44dbaa0708f68781d48ee752a4a8814b
          return nullptr;
      }
  
-@@ -347,7 +353,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
+@@ -369,7 +375,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
      auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
              mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
      cb(scores, "indexer_score", il);
@@ -151,6 +151,3 @@ index 866c65cfce0fbd9afc0407795fc2e21be56b1e21..44dbaa0708f68781d48ee752a4a8814b
      cb(indices, "indexer_top_k", il);
      return build_top_k_mask(mask, indices, il);
  }
--- 
-2.53.0
-

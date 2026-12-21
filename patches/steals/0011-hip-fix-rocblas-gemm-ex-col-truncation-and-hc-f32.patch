@@ -1,38 +1,80 @@
-From 511e81283edb51eaa0b87902cf9d5c29a43400e3 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 01:34:04 +0000
-Subject: [PATCH] fix(hip): guard rocblas_gemm_ex >= 2^20 cols and keep
+Subject: [PATCH 12/15] fix(hip): chunk large-N rocBLAS sgemm/gemm_ex and keep
  NemoChonk HC mix in F32
 
+ROCm 10.2 Tensile silently zeroes output columns >= 2^21 (rocblas_gemm_ex
+F16/BF16) and >= 2^22 (rocblas_sgemm F32) while returning
+rocblas_status_success. Remove the F32 promotion workaround and tile large-N
+(ne11 > 2^19) GEMMs into chunks of at most 2^19 columns in both paths.
 ---
- ggml/src/ggml-cuda/mm.cu | 8 ++++++++
- src/models/nemochonk.cpp | 9 ++++++++-
- 2 files changed, 16 insertions(+), 1 deletion(-)
+ ggml/src/ggml-cuda/mm.cu | 32 ++++++++++++++++++++++++++++++++
+ src/models/nemochonk.cpp |  9 ++++++++-
+ 2 files changed, 40 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index ff12c942..be9686c0 100644
+index 0f5abf64..34e73d21 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
-@@ -545,6 +545,14 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
-     } else if (prec == GGML_PREC_F32) {
-         compute_type = GGML_TYPE_F32;
-     }
+@@ -336,6 +336,13 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
+     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
+     //     probably because the internal kernel selection logic is suboptimal.
 +#if defined(GGML_USE_HIP)
-+    // ROCm 10.2 Tensile rocblas_gemm_ex under ROCBLAS_USE_HIPBLASLT=0 silently zeroes
-+    // output columns >= 2^21 for F16/BF16 while returning rocblas_status_success.
-+    // Promoting large-N GEMMs (>= 2^20 columns) to F32 routes to rocblas_sgemm.
-+    if (compute_type != GGML_TYPE_F32 && src1->ne[1] >= (1LL << 20)) {
-+        compute_type = GGML_TYPE_F32;
-+    }
++    // ROCm 10.2 Tensile silently zeroes output columns >= 2^21 (gemm_ex F16/BF16) and
++    // >= 2^22 (sgemm F32) while returning rocblas_status_success. Tile large-N GEMMs
++    // into chunks of at most 2^19 columns to stay well below the grid overflow limit.
++    constexpr int64_t hip_max_gemm_n = 1LL << 19;
++    const size_t dst_elem_size = (prefer_f32_output || compute_type == GGML_TYPE_F32) ? sizeof(float) : sizeof(cuda_t);
 +#endif
- 
-     // Parse GGML_CUDA_CUBLAS_COMPUTE_TYPE once: this runs for every cuBLAS matmul, and getenv() is
-     // expensive on Windows (whose getenv returns a pointer that must not be retained across calls).
+     if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+ #if defined(GGML_USE_HIP)
+         // block 06: the F32 skinny prefill GEMM.  Taking this shape out of rocBLAS/hipBLASLt is what makes
+@@ -347,6 +354,16 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                 ggml_cuda_mmf32_supported(cc, ne01, ne11, ne10, ldc)) {
+             ggml_cuda_mul_mat_f32_skinny(ctx, ne01, ne11, ne10, ldc,
+                                          (const float *) src0_ptr, (const float *) src1_ptr, (float *) dst_ptr);
++        } else if (ne11 > hip_max_gemm_n) {
++            for (int64_t col = 0; col < ne11; col += hip_max_gemm_n) {
++                const int64_t chunk_n = std::min(hip_max_gemm_n, ne11 - col);
++                CUBLAS_CHECK(
++                    cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                            ne01, chunk_n, ne10,
++                            (const float *) alpha, (const float *) src0_ptr, s01,
++                                                   (const float *) src1_ptr + col * s11, s11,
++                            (const float *) beta,  (float       *) dst_ptr  + col * ldc, ldc));
++            }
+         } else
+ #endif
+         CUBLAS_CHECK(
+@@ -356,6 +373,21 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                                            (const float *) src1_ptr, s11,
+                     (const float *) beta,  (float       *)  dst_ptr, ldc));
+     } else if (ne12 == 1 && ne13 == 1) {
++#if defined(GGML_USE_HIP)
++        if (ne11 > hip_max_gemm_n) {
++            for (int64_t col = 0; col < ne11; col += hip_max_gemm_n) {
++                const int64_t chunk_n = std::min(hip_max_gemm_n, ne11 - col);
++                CUBLAS_CHECK(
++                    cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                            ne01, chunk_n, ne10,
++                            alpha, src0_ptr, cu_data_type_a, s01,
++                                   src1_ptr + col * s11, cu_data_type_b, s11,
++                            beta,  dst_ptr  + (size_t) col * (size_t) ldc * dst_elem_size, cu_data_type, ldc,
++                            cu_compute_type,
++                            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++            }
++        } else
++#endif
+         CUBLAS_CHECK(
+             cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ne01, ne11, ne10,
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index b0a58d13..a2029944 100644
+index c453f96c..917bc409 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
-@@ -242,12 +242,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+@@ -264,12 +264,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
      auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
      auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
          auto * sum = build_lora_mm(weights, streams);
@@ -53,6 +95,3 @@ index b0a58d13..a2029944 100644
      };
  
      for (int il = 0; il < n_layer; ++il) {
--- 
-2.53.0
-

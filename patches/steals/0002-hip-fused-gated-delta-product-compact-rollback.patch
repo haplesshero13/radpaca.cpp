@@ -1,9 +1,12 @@
-From 86808bd95298538eafdf25279254dd51f32cc4a4 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 15:12:51 +0000
-Subject: [PATCH] feat(nemochonk): port fused GATED_DELTA_PRODUCT, compact
- state, and rollback for HIP
+Date: Mon, 21 Dec 2026 16:12:01 +0000
+Subject: [PATCH 03/15] feat(nemochonk): port fused GATED_DELTA_PRODUCT,
+ compact state, and rollback for HIP
 
+Ported from radpaca.cpp steals/0002 (86808bd9). Moved test_gated_delta_product
+cases from tests/test-backend-ops.cpp to tests/test-backend-ops/recurrent.cpp
+following the upstream test split.
 ---
  ggml/include/ggml-rpc.h                |   4 +-
  ggml/include/ggml.h                    |  35 +++++
@@ -15,16 +18,18 @@ Subject: [PATCH] feat(nemochonk): port fused GATED_DELTA_PRODUCT, compact
  ggml/src/ggml-cuda/gated_delta_net.cuh |   4 +
  ggml/src/ggml-cuda/ggml-cuda.cu        |   5 +
  ggml/src/ggml.c                        |  74 ++++++++-
- src/llama-arch.cpp                     |   1 +
- src/llama-context.cpp                  |   9 +-
+ src/llama-arch.cpp                     |   2 +-
+ src/llama-context.cpp                  |  13 +-
  src/llama-hparams.cpp                  |   3 +-
  src/llama-hparams.h                    |   1 +
  src/models/nemochonk.cpp               |  84 ++++++++--
- tests/test-backend-ops.cpp             | 117 ++++++++++++++
- 16 files changed, 643 insertions(+), 24 deletions(-)
+ tests/test-backend-ops/common.cpp      |   1 +
+ tests/test-backend-ops/common.h        |   2 +-
+ tests/test-backend-ops/recurrent.cpp   | 117 ++++++++++++++
+ 18 files changed, 648 insertions(+), 27 deletions(-)
 
 diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
-index aa04103ee160fd891695a0e610f2441991124aca..66ac2c199f7f142a92db36c59c6dfa0c864d2904 100644
+index aa04103e..66ac2c19 100644
 --- a/ggml/include/ggml-rpc.h
 +++ b/ggml/include/ggml-rpc.h
 @@ -16,10 +16,10 @@ extern "C" {
@@ -41,7 +46,7 @@ index aa04103ee160fd891695a0e610f2441991124aca..66ac2c199f7f142a92db36c59c6dfa0c
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index ce6219b6b6d918d8d29becca359bb8bf0456ab23..1ae69d3ba4f5d91ed0a1272b2cab19d3a3e7799f 100644
+index 576a2608..c070ea7e 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -465,6 +465,8 @@ extern "C" {
@@ -94,7 +99,7 @@ index ce6219b6b6d918d8d29becca359bb8bf0456ab23..1ae69d3ba4f5d91ed0a1272b2cab19d3
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 510063cb87267c3368fd2c82607bd67b11cefd48..52bfd7fe2c1297872badd8d5c8a68fdd233b6d03 100644
+index 510063cb..52bfd7fe 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -2148,7 +2148,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
@@ -108,7 +113,7 @@ index 510063cb87267c3368fd2c82607bd67b11cefd48..52bfd7fe2c1297872badd8d5c8a68fdd
              } break;
              case GGML_OP_LIGHTNING_INDEXER: {
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 45297bdeae1887364095e3e4fb83782cbfc7bfe4..7b918531fa1fda0c40c6f6b252e9057bf209a7a3 100644
+index 8abe941f..f3bae8f2 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -2307,6 +2307,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
@@ -130,7 +135,7 @@ index 45297bdeae1887364095e3e4fb83782cbfc7bfe4..7b918531fa1fda0c40c6f6b252e9057b
          case GGML_OP_DSV4_HC_COMB:
          case GGML_OP_DSV4_HC_PRE:
          case GGML_OP_DSV4_HC_POST:
-@@ -3284,6 +3289,13 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3289,6 +3294,13 @@ struct ggml_cplan ggml_graph_plan(
                          const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0);
                          cur = per_thread * sizeof(float) * n_tasks;
                      } break;
@@ -145,7 +150,7 @@ index 45297bdeae1887364095e3e4fb83782cbfc7bfe4..7b918531fa1fda0c40c6f6b252e9057b
                      {
                          // per-token scratch: xn [hc_dim] + lo [hc_lr] + gate [hc_dim]
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index c6906abf2d9a7e4717ee325198251faace600ad8..5d7a06f8c6478ee8ced8801ed2222b727473f326 100644
+index 2a81bb59..35b1077e 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -11796,6 +11796,114 @@ void ggml_compute_forward_gated_delta_net(
@@ -264,7 +269,7 @@ index c6906abf2d9a7e4717ee325198251faace600ad8..5d7a06f8c6478ee8ced8801ed2222b72
  
  static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index 47f05d05bd67462d6916756c8edf09113983d29e..395b1abe308e5bfb5f1b691830989ad66e1ddf6f 100644
+index 47f05d05..395b1abe 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
 @@ -105,6 +105,7 @@ void ggml_compute_forward_rwkv_wkv7(const struct ggml_compute_params * params, s
@@ -276,7 +281,7 @@ index 47f05d05bd67462d6916756c8edf09113983d29e..395b1abe308e5bfb5f1b691830989ad6
  void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 7543485a6ce3f9eaad3802a60d19214f7d1869f9..4f522e6b1685cc4e0172eedda07b660e1de760da 100644
+index 7543485a..4f522e6b 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
 @@ -1276,3 +1276,209 @@ void ggml_cuda_op_gated_delta_net_prologue(
@@ -490,7 +495,7 @@ index 7543485a6ce3f9eaad3802a60d19214f7d1869f9..4f522e6b1685cc4e0172eedda07b660e
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cuh b/ggml/src/ggml-cuda/gated_delta_net.cuh
-index cd624d2dea7969acbdf0be4389ed3fd0a9c712ef..64da8710062aa6fdb0fd5d1d3ee664bff40821a5 100644
+index cd624d2d..64da8710 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cuh
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cuh
 @@ -48,3 +48,7 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor
@@ -502,7 +507,7 @@ index cd624d2dea7969acbdf0be4389ed3fd0a9c712ef..64da8710062aa6fdb0fd5d1d3ee664bf
 +bool ggml_cuda_gated_delta_product_supported(int device, const ggml_tensor * op);
 +void ggml_cuda_op_gated_delta_product(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 87c42c3570f9e03ec43f0a8844c748eef7a8fad0..b430860c8b5ded36cf45b89f285e2dcea423317a 100644
+index 862416d1..9c715bbb 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -11172,6 +11172,9 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
@@ -515,7 +520,7 @@ index 87c42c3570f9e03ec43f0a8844c748eef7a8fad0..b430860c8b5ded36cf45b89f285e2dce
          case GGML_OP_DSV4_HC_COMB:
              ggml_cuda_op_dsv4_hc_comb(ctx, dst);
              break;
-@@ -15361,6 +15364,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -15366,6 +15369,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
          case GGML_OP_GATED_DELTA_NET:
              return ggml_are_same_stride(op->src[0], op->src[1]);
@@ -525,7 +530,7 @@ index 87c42c3570f9e03ec43f0a8844c748eef7a8fad0..b430860c8b5ded36cf45b89f285e2dce
              return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                  op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 25576bcc30302e6dc9d31f1806d5edb3dbbc358b..41507b0539aa2fb9d2d4d681c24b8db1a741db08 100644
+index 25576bcc..41507b05 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1141,9 +1141,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -628,10 +633,10 @@ index 25576bcc30302e6dc9d31f1806d5edb3dbbc358b..41507b0539aa2fb9d2d4d681c24b8db1
  
  struct ggml_tensor * ggml_lightning_indexer(
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index f3330c8eef448cef9135633aa5517e59890e5e4e..f75f7e65378bdd4fa2920c1ad553cf755f959c2a 100644
+index 9ef466ef..d1385b25 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -1559,6 +1559,7 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
+@@ -1568,6 +1568,7 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
  
  bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
      switch (arch) {
@@ -639,8 +644,16 @@ index f3330c8eef448cef9135633aa5517e59890e5e4e..f75f7e65378bdd4fa2920c1ad553cf75
          case LLM_ARCH_KIMI_K3:
          case LLM_ARCH_KIMI_K31:
          case LLM_ARCH_RAON1_MINI:
+@@ -1575,7 +1576,6 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_CLOVER_MOE:
+         case LLM_ARCH_QWEN4EXP:
+-        case LLM_ARCH_NEMOCHONK:
+         case LLM_ARCH_DEEPSEEK4:
+         case LLM_ARCH_DEEPSEEK41:
+         case LLM_ARCH_GLM5_NEXT:
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index ef4d249984cea6e62d5c2382067779ea8e96194b..6cd397cfffa4d91135cdaf00315f10dfb5bcb505 100644
+index 206797f5..fde52347 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -613,9 +613,12 @@ llama_context::llama_context(
@@ -659,11 +672,24 @@ index ef4d249984cea6e62d5c2382067779ea8e96194b..6cd397cfffa4d91135cdaf00315f10df
          cparams.n_rs_seq = 0;
      }
  
+@@ -627,9 +630,11 @@ llama_context::llama_context(
+     // architecture list is kept verbatim below: if it grows, this block is the one that decides.
+     // (upstream 67c5ad3dd: NEMOCHONK joins the delta-net rollback list; TODO: consider a dedicated
+     // llm_arch_supports_rs_replay helper for the delta-net architecture list)
++    // Note: NemoChonk is excluded because radpaca.cpp's fused compact build_gdp uses snapshot
++    // planes (1 + n_rs_seq) rather than pending-input rs_replay.
+     cparams.rs_replay = cparams.n_rs_seq > 0 && (
+             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+-            model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_NEMOCHONK ||
++            model.arch == LLM_ARCH_CLOVER_MOE ||
+             // KDA
+             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
+             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
-index 7117e07eca51c5ce4a94efebec22098e99a9ac8b..233156feaad8b04e5a7b4c3f415d9622330d7694 100644
+index e4337486..69efec7b 100644
 --- a/src/llama-hparams.cpp
 +++ b/src/llama-hparams.cpp
-@@ -274,7 +274,8 @@ uint32_t llama_hparams::n_embd_s() const {
+@@ -278,7 +278,8 @@ uint32_t llama_hparams::n_embd_s() const {
      }
  
      if (ssm_householder_count) {
@@ -674,7 +700,7 @@ index 7117e07eca51c5ce4a94efebec22098e99a9ac8b..233156feaad8b04e5a7b4c3f415d9622
  
      // corresponds to Mamba's ssm_states size
 diff --git a/src/llama-hparams.h b/src/llama-hparams.h
-index 5a6e3e701b0db7f5d4f70ba0392a32b327f2feaf..7321118b5db7d0fa6f951c123bac2759c573f5c9 100644
+index fcaef3fe..41b7a503 100644
 --- a/src/llama-hparams.h
 +++ b/src/llama-hparams.h
 @@ -216,6 +216,7 @@ struct llama_hparams {
@@ -686,7 +712,7 @@ index 5a6e3e701b0db7f5d4f70ba0392a32b327f2feaf..7321118b5db7d0fa6f951c123bac2759
      float    ssm_norm_eps = 0.0f; // 0 = use f_norm_rms_eps
  
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 44dbaa0708f68781d48ee752a4a8814bb82b944c..a61dad8b987716165715cfae150c2af6cb7b1545 100644
+index ce93a729..d7e72850 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -3,6 +3,25 @@
@@ -723,7 +749,7 @@ index 44dbaa0708f68781d48ee752a4a8814bb82b944c..a61dad8b987716165715cfae150c2af6
      hparams.relu_clamp            = 16.0f;
  
      std::string bias;
-@@ -389,22 +409,56 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -411,22 +431,56 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
          g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
      }
  
@@ -795,11 +821,36 @@ index 44dbaa0708f68781d48ee752a4a8814bb82b944c..a61dad8b987716165715cfae150c2af6
      out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
      out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
      out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
-diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 01920ee86167d04340a9ffe6ae97ce0d771aa609..25125332f7832087ebfec9ff511f36d531ef0ea6 100644
---- a/tests/test-backend-ops.cpp
-+++ b/tests/test-backend-ops.cpp
-@@ -6645,6 +6645,90 @@ struct test_gated_delta_net : public test_case {
+diff --git a/tests/test-backend-ops/common.cpp b/tests/test-backend-ops/common.cpp
+index ffdeda8d..355efee6 100644
+--- a/tests/test-backend-ops/common.cpp
++++ b/tests/test-backend-ops/common.cpp
+@@ -1093,6 +1093,7 @@ test_group test_op_group(ggml_op op) {
+         case GGML_OP_SSM_CONV:
+         case GGML_OP_SSM_SCAN:
+         case GGML_OP_GATED_DELTA_NET:
++        case GGML_OP_GATED_DELTA_PRODUCT:
+         case GGML_OP_RWKV_WKV6:
+         case GGML_OP_RWKV_WKV7:
+         case GGML_OP_GATED_LINEAR_ATTN:
+diff --git a/tests/test-backend-ops/common.h b/tests/test-backend-ops/common.h
+index a83c81f3..2b8d1681 100644
+--- a/tests/test-backend-ops/common.h
++++ b/tests/test-backend-ops/common.h
+@@ -297,7 +297,7 @@ const char * test_group_name(test_group group);
+ 
+ // when adding a ggml op: list it here if its tests belong in a group other than TEST_GROUP_OTHER,
+ // then update the count
+-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
++static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
+ 
+ test_group test_op_group(ggml_op op);
+ 
+diff --git a/tests/test-backend-ops/recurrent.cpp b/tests/test-backend-ops/recurrent.cpp
+index 91927c1d..36a529bb 100644
+--- a/tests/test-backend-ops/recurrent.cpp
++++ b/tests/test-backend-ops/recurrent.cpp
+@@ -361,6 +361,90 @@ struct test_gated_delta_net : public test_case {
      }
  };
  
@@ -890,9 +941,9 @@ index 01920ee86167d04340a9ffe6ae97ce0d771aa609..25125332f7832087ebfec9ff511f36d5
  // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
  struct test_gated_delta_net_replay : public test_case {
      const int64_t head_count; // k heads
-@@ -18489,6 +18573,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
-     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));
+@@ -646,6 +730,29 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 32, 4));
+     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 128, 4));
  
 +    // NemoChonk rectangular delta product: decode, short and odd prefill, two sequences, square or compact state, BF16 q/k/v
 +    for (ggml_type type_qkv : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
@@ -920,9 +971,9 @@ index 01920ee86167d04340a9ffe6ae97ce0d771aa609..25125332f7832087ebfec9ff511f36d5
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
      // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, true, false, 1, false, false, false, false, -20.0f, GGML_TYPE_BF16));
-@@ -19676,6 +19783,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {128, 16, 2, 3}, 2));
-     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {64, 16, 2, 3}, 3));
+@@ -804,6 +911,16 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 64, 8, 512, 1));	// Nemotron-3.5-Lightning prefill
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 64, 8,   1, 1));
  
 +    // GATED_DELTA_PRODUCT: NemoChonk shape (24 heads, S_k=128, S_v=64, R=3), decode and prefill, compact and square state
 +    for (int64_t n_seq_tokens : { 1, 4, 64, 512, 4096 }) {
@@ -937,6 +988,3 @@ index 01920ee86167d04340a9ffe6ae97ce0d771aa609..25125332f7832087ebfec9ff511f36d5
      // GATED_DELTA_NET: realistic model configurations
      // TG: n_seq_tokens=1 (autoregressive)
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));   // Qwen3.5-like: 32 heads, d=128
--- 
-2.53.0
-

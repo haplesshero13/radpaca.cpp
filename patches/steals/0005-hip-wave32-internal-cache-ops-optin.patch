@@ -1,8 +1,8 @@
-From 8ebdda6a1d87f70850d551c87635a14f0653c205 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:13:36 +0000
-Subject: [PATCH] feat(hip): enable GGML_CUDA_INTERNAL_CACHE_OPS on wave32 and
- opt-in --upstream-moe-cache
+Subject: [PATCH 06/15] feat(hip): enable GGML_CUDA_INTERNAL_CACHE_OPS on
+ wave32 and opt-in --upstream-moe-cache
 
 ---
  common/arg.cpp                      | 45 +++++++++++++++--
@@ -17,7 +17,7 @@ Subject: [PATCH] feat(hip): enable GGML_CUDA_INTERNAL_CACHE_OPS on wave32 and
  9 files changed, 128 insertions(+), 29 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index e757cb868065ffc1d6800d69675ca3589376ea90..4f7cf7e67cc93df61eaaf989c8a2925b854b2995 100644
+index 53f05734..a33aaeb1 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -785,6 +785,8 @@ static void common_params_apply_system_config(common_params & params, llama_exam
@@ -61,7 +61,7 @@ index e757cb868065ffc1d6800d69675ca3589376ea90..4f7cf7e67cc93df61eaaf989c8a2925b
      postprocess_cpu_params(params.cpuparams,       nullptr);
      postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
  
-@@ -3135,17 +3162,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3163,17 +3190,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
          }
      ).set_env("LLAMA_ARG_N_CPU_MOE"));
@@ -94,10 +94,10 @@ index e757cb868065ffc1d6800d69675ca3589376ea90..4f7cf7e67cc93df61eaaf989c8a2925b
      ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
      add_opt(common_arg(
 diff --git a/common/common.h b/common/common.h
-index d895d4a140e55c80345f4f98a7691554aefa016c..58a7d94dd4a21b97c7c12b72742499542b9a4a8e 100644
+index b3ed590b..037ba9c0 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -748,6 +748,8 @@ struct common_params {
+@@ -754,6 +754,8 @@ struct common_params {
      // option's deprecated alias.
      int32_t kv_resident_cells = 0;
  
@@ -105,12 +105,12 @@ index d895d4a140e55c80345f4f98a7691554aefa016c..58a7d94dd4a21b97c7c12b7274249954
 +    int    moe_cache_mib       = -1;    // raw --moe-cache-mib value resolved after parsing against upstream_moe_cache
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
- 
+     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index b430860c8b5ded36cf45b89f285e2dcea423317a..d9792ea816d7c2804312cb5ae7f9a928d817f1df 100644
+index 9c715bbb..4e58cf6f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -15442,7 +15442,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -15447,7 +15447,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_TOP_K_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
          case GGML_OP_CUSTOM:
@@ -120,7 +120,7 @@ index b430860c8b5ded36cf45b89f285e2dcea423317a..d9792ea816d7c2804312cb5ae7f9a928
  #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
              return false;
 diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
-index 62ac0ce14e6d622dbc5ea816027dbe1f172b2fa2..343c994d1f7c24eb315896eb15e24b4c791295fb 100644
+index 62ac0ce1..343c994d 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cu
 +++ b/ggml/src/ggml-cuda/internal-ops.cu
 @@ -1,10 +1,12 @@
@@ -310,7 +310,7 @@ index 62ac0ce14e6d622dbc5ea816027dbe1f172b2fa2..343c994d1f7c24eb315896eb15e24b4c
  }
  
 diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-ops.cuh
-index b706becbea51a0779c478687566e3a5bdc98bb2e..03f2a26a2c6d3a90f1d622abb71dd38bef26c2b8 100644
+index b706becb..03f2a26a 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cuh
 +++ b/ggml/src/ggml-cuda/internal-ops.cuh
 @@ -7,7 +7,7 @@
@@ -323,7 +323,7 @@ index b706becbea51a0779c478687566e3a5bdc98bb2e..03f2a26a2c6d3a90f1d622abb71dd38b
  // false if the node is not an internal op of this backend
  bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
-index 9b50be83b6642a38442edf1b805411ee1c99f41d..5057d919db123f281f6f76a8f1e986509fd1d1b7 100644
+index 9b50be83..5057d919 100644
 --- a/ggml/src/ggml-cuda/vendors/hip.h
 +++ b/ggml/src/ggml-cuda/vendors/hip.h
 @@ -63,6 +63,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
@@ -347,10 +347,10 @@ index 9b50be83b6642a38442edf1b805411ee1c99f41d..5057d919db123f281f6f76a8f1e98650
  #define cudaStream_t hipStream_t
  #define cudaSuccess hipSuccess
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index 75d6d2375ba498f2c935cb6cb37db816e5aa774f..8feef82516884230b266785d8f276a605965ad70 100644
+index 36d5373a..05929f07 100644
 --- a/src/llama-expert-tier.cpp
 +++ b/src/llama-expert-tier.cpp
-@@ -41,12 +41,19 @@
+@@ -40,12 +40,19 @@
  // Host-resident expert weights are always pinned (`ROCm_Host`): the GPU reads the host master in
  // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
  // `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
@@ -371,7 +371,7 @@ index 75d6d2375ba498f2c935cb6cb37db816e5aa774f..8feef82516884230b266785d8f276a60
          // issue #130: route through the device API (the pool is global in ggml-cuda, so any device serves;
          // a backend without the callback is a no-op).
          for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-@@ -69,6 +76,9 @@ ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev
+@@ -68,6 +75,9 @@ ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev
      if (dev == nullptr) {
          return nullptr;
      }
@@ -381,7 +381,7 @@ index 75d6d2375ba498f2c935cb6cb37db816e5aa774f..8feef82516884230b266785d8f276a60
      static const bool pin_master = getenv("LLAMA_HOST_MASTER_PINNED") != nullptr;
      // wip/host-expert-tier: with a `-lme` plan the decision is per TENSOR.  A hole keeps the read-only model
      // mapping (pageable, served through the bounded pool or the per-table bounce ring); everything else gets
-@@ -345,7 +355,8 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
+@@ -344,7 +354,8 @@ void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
      // escape hatch.
      const char * tier_env = getenv("MOE_HOST_TIER");
      const bool force_tensor = tier_env != nullptr && strcmp(tier_env, "tensor") == 0;
@@ -392,10 +392,10 @@ index 75d6d2375ba498f2c935cb6cb37db816e5aa774f..8feef82516884230b266785d8f276a60
          for (const auto & c : cands) {
              host_experts_holes.insert(c.name);
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 3ad8ac29b01d7df99d3ae5c4d3bf5875e1c974ab..0ec9cf5031335c5a2d35f4d3ba707115faf7d94a 100644
+index 2da9acb6..1ef79d46 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -696,7 +696,8 @@ llama_model_loader::llama_model_loader(
+@@ -704,7 +704,8 @@ llama_model_loader::llama_model_loader(
      // Host-resident expert weights are pinned by default (`ROCm_Host`): the GPU reads the host master in
      // place, which a pageable `CPU_Mapped` master cannot do without XNACK (issue #116).  The pageable
      // `--host-experts mmap` mode and the legacy `LLAMA_MMAP_HOST_EXPERTS=0` were removed for RDNA.
@@ -405,7 +405,7 @@ index 3ad8ac29b01d7df99d3ae5c4d3bf5875e1c974ab..0ec9cf5031335c5a2d35f4d3ba707115
      this->host_experts_limit_gib = host_experts_limit_gib;
      llama_host_experts_mode_apply(host_experts_mode, __func__);
      if (this->host_experts_mode == LLAMA_HOST_EXPERTS_MODE_POOL && !this->use_mmap) {
-@@ -1896,7 +1897,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -2078,7 +2079,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              }
          }
  
@@ -415,10 +415,10 @@ index 3ad8ac29b01d7df99d3ae5c4d3bf5875e1c974ab..0ec9cf5031335c5a2d35f4d3ba707115
              // wip/apu-expert-gtt P3, ARENA mode: an expert table is a HOLE in the read-only model mapping.  The
              // buffer type allocates nothing and pins nothing; `llama-model.cpp`'s `host_master_mapped` path puts
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index 21f0265112d082527261ddb8eeef3b1f7daa7230..f8b29d47bb7b5d7edf9cf64d38794592b60567eb 100644
+index 210e0c15..1da9b2a8 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
-@@ -26,6 +26,9 @@ size_t host_experts_available_bytes();
+@@ -28,6 +28,9 @@ size_t host_experts_available_bytes();
  // route the requested `--host-experts` mode to the device API (issue #130); a no-op for the pinned/mmap modes.
  // Defined with the expert tier (`src/llama-expert-tier.cpp`) and called from both sides of the seam.
  void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, const char * func);
@@ -428,6 +428,3 @@ index 21f0265112d082527261ddb8eeef3b1f7daa7230..f8b29d47bb7b5d7edf9cf64d38794592
  // `blk.12.ffn_gate_exps.weight` -> 12, or -1.  Declared here for the same reason as the two above: the GTT
  // store's planner (`src/llama-expert-gtt.cpp`, patch-restructure T7) needs it and it is defined with the host
  // expert tier.
--- 
-2.53.0
-

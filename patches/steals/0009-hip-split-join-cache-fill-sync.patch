@@ -1,7 +1,7 @@
-From 60105a47f9ab254d28bfdfbb996926ad4f3ed72d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:53:53 +0000
-Subject: [PATCH] perf(hip): port per-bank split-join cache_fill sync for
+Subject: [PATCH 10/15] perf(hip): port per-bank split-join cache_fill sync for
  upstream MoE cache
 
 ---
@@ -11,7 +11,7 @@ Subject: [PATCH] perf(hip): port per-bank split-join cache_fill sync for
  3 files changed, 161 insertions(+), 26 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d9792ea816d7c2804312cb5ae7f9a928d817f1df..f670cbf9a834626984142768adf6cbac3da985bb 100644
+index 4e58cf6f..18fe8ff6 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -12626,6 +12626,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
@@ -40,7 +40,7 @@ index d9792ea816d7c2804312cb5ae7f9a928d817f1df..f670cbf9a834626984142768adf6cbac
                  if (node == cuda_ctx->gdn_row_rec.g2) {
                      continue;
 diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
-index f81f90c4a56c3c5cc0392a2c4e57cdd12605e102..0d539edd9b53f46b31b8e2e27eb725b3cb66cfd6 100644
+index f81f90c4..0d539edd 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cu
 +++ b/ggml/src/ggml-cuda/internal-ops.cu
 @@ -840,10 +840,98 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
@@ -244,7 +244,7 @@ index f81f90c4a56c3c5cc0392a2c4e57cdd12605e102..0d539edd9b53f46b31b8e2e27eb725b3
  
      // a node that takes the result of an open host call waits for its function
 diff --git a/ggml/src/ggml-cuda/internal-ops.cuh b/ggml/src/ggml-cuda/internal-ops.cuh
-index 03f2a26a2c6d3a90f1d622abb71dd38bef26c2b8..1ea9592a12c0a2de1debb90a8f2e5e785adfac69 100644
+index 03f2a26a..1ea9592a 100644
 --- a/ggml/src/ggml-cuda/internal-ops.cuh
 +++ b/ggml/src/ggml-cuda/internal-ops.cuh
 @@ -18,7 +18,14 @@ struct ggml_cuda_internal_async {
@@ -263,6 +263,3 @@ index 03f2a26a2c6d3a90f1d622abb71dd38bef26c2b8..1ea9592a12c0a2de1debb90a8f2e5e78
      std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
      std::vector<const ggml_tensor *> calls; // host calls that did not join yet, on the last stream
  
--- 
-2.53.0
-

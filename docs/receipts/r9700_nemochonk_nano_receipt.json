@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "verified_tree_sha": "ef7a2a7f8cc560b99e4b9226590b6cc00c9acd66",
+  "verified_tree_sha": "0540a4478042e58afd1612c17b5d3b19d9fc708c",
   "base_repo": "https://github.com/stew675/llama.cpp.git",
   "base_branch": "rdna-boosts",
-  "base_sha": "555cd5804a0364d0416b0d15779740e77474645e",
+  "base_sha": "8fbfd9baaaae2461f36f7cfd7f5c9d454c668f5c",
   "chonk_reference_repo": "https://github.com/V3sr/chonk.cpp",
-  "chonk_reference_sha": "18c72893f4c44b520a93840b1ea29c7e1ce7",
+  "chonk_reference_sha": "add252e96692b4e4f2159255b27bdae42f1f0229",
   "hardware": {
     "gpu": "AMD Radeon AI PRO R9700",
     "arch": "gfx1201",
@@ -36,8 +36,11 @@
       "spec_draft_n_max": 2
     },
     "nemochonk_flash_422b_default_check": {
-      "base": "NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf",
-      "ctx_size": 98304,
+      "repo": "Xylolabs/NemoChonk-Flash-422B-A24B-Preview-GSQ-RCO-GGUF",
+      "quant": "IQ2_XXS",
+      "mmproj": "ggml-org Q8_0 mmproj",
+      "ctx_size": 262144,
+      "ubatch_size": 1024,
       "moe_cache_mib": 16000,
       "limit_host_experts": 92,
       "upstream_moe_cache": false
@@ -132,7 +135,7 @@
           "accept_rate_pct": 60.13
         }
       },
-      "note": "Wave 2 (wave32 internal cache ops + --upstream-moe-cache + after_lookup prefetch + early ballot, 20200 MiB)"
+      "note": "Upstream MoE cache (wave32 internal cache ops + --upstream-moe-cache + after_lookup prefetch + early ballot, 20200 MiB)"
     },
     "full_overlay_default_20200": {
       "moe_cache_mib": 20200,
@@ -733,21 +736,192 @@
     "prefill_stage_ms": 110.228,
     "prefill_drain_ms": 0.008
   },
-  "flash_422b_default_path_check": {
-    "upstream_moe_cache": false,
-    "load_s": 412.8,
-    "vram_after_load_mib": 31437.9,
+  "r581_verified_recheck": {
+    "verified_tree_sha": "0540a4478042e58afd1612c17b5d3b19d9fc708c",
+    "version": "version: 1.2.0-dev (build 198, commit 0540a447)",
+    "moe_cache_mib": 20200,
+    "ctx_size": 262144,
+    "ubatch_size": 1024,
+    "load_s": 91.37,
+    "warmup": "populated 6336/6336 MoE cache slots, 19.72 GiB in 0.75 s",
+    "rs_replay": false,
+    "borrow_guard_log": "sched_reserve: skipping MoE cache borrowing because pp graph has splits = 58 > 1",
+    "vram_after_load_mib": 29067.6,
+    "vram_after_run_mib": 28457.6,
     "vram_total_mib": 32624.0,
-    "cache_engine_messages": [
-      "warn: --moe-cache-mib 16000 sizes this delivery's MoE expert cache as a TOTAL over the devices that hold host-resident experts (in proportion to the split) -- not upstream's llama_moe_cache, which is dormant when the delivery is applied; 0 disables the cache.  Per-device spelling: MOE_EXPERT_CACHE_MIB.",
-      "0.12.664.070 I resolve_total_locked: MOE_EXPERT_CACHE_MIB_TOTAL: 16000 MiB total -> 16000 MiB on 1 device(s), in proportion to each device's host-resident expert bytes (99792 MiB over the split); MOE_EXPERT_CACHE_MIB is the per-device spelling and wins over this."
-    ],
+    "env": {
+      "LLAMA_MOE_CACHE_SPLIT_JOIN": "0",
+      "LLAMA_MOE_CACHE_STATS": "1",
+      "ROCBLAS_USE_HIPBLASLT": "0"
+    },
     "results": {
       "car_wash_t0": {
         "prompt_n": 37,
-        "prompt_tps": 6.49,
-        "predicted_n": 109,
-        "decode_tps": 17.48
+        "prompt_tps": 26.21,
+        "predicted_n": 108,
+        "decode_tps": 36.10,
+        "draft_n": 104,
+        "draft_n_accepted": 56,
+        "accept_rate_pct": 53.85
+      },
+      "quicksort_t0": {
+        "prompt_n": 32,
+        "prompt_tps": 107.82,
+        "predicted_n": 1024,
+        "decode_tps": 39.62,
+        "draft_n": 919,
+        "draft_n_accepted": 562,
+        "accept_rate_pct": 61.15
+      },
+      "quicksort_t1": {
+        "prompt_n": 4,
+        "prompt_tps": 60.83,
+        "predicted_n": 1024,
+        "decode_tps": 37.97,
+        "draft_n": 967,
+        "draft_n_accepted": 539,
+        "accept_rate_pct": 55.74
+      },
+      "rag_synthesis_t0": {
+        "prompt_n": 4118,
+        "prompt_tps": 599.98,
+        "predicted_n": 512,
+        "decode_tps": 38.40,
+        "draft_n": 456,
+        "draft_n_accepted": 283,
+        "accept_rate_pct": 62.06
+      }
+    },
+    "parity": {
+      "car_wash_t0": {
+        "exact_content": true,
+        "exact_reasoning": true,
+        "len_content": [78, 78],
+        "len_reasoning": [351, 351]
+      },
+      "quicksort_t0": {
+        "exact_content": true,
+        "exact_reasoning": true,
+        "len_content": [0, 0],
+        "len_reasoning": [4045, 4045]
+      },
+      "rag_synthesis_t0": {
+        "exact_content": true,
+        "exact_reasoning": true,
+        "len_content": [377, 377],
+        "len_reasoning": [1548, 1548]
+      }
+    },
+    "moe_cache_stats": {
+      "layers": 28,
+      "tokens": 3735,
+      "lookups": 784972,
+      "hits": 726601,
+      "gpu_misses": 58371,
+      "cpu_misses": 0,
+      "hit_rate_pct": 92.5639385863445,
+      "h2d_bytes": 195095494656,
+      "h2d_mib_per_tok": 49.8146084337349,
+      "prefetch_issued": 58371,
+      "prefetch_hits": 726601,
+      "prefetch_bytes": 195095494656,
+      "prefill_stream_batches": 3,
+      "prefill_layers_staged": 84,
+      "prefill_h2d_bytes": 63631264768,
+      "prefill_d2d_bytes": 53243412480,
+      "prefill_cached_pairs_reused": 15930,
+      "prefill_h2d_pairs": 19036,
+      "prefill_leased_mib": 3270.375,
+      "prefill_fallback_count": 1,
+      "prefill_selective": 1,
+      "prefill_lookahead": 1,
+      "prefill_selected_pairs": 30620,
+      "prefill_skipped_pairs": 12388,
+      "prefill_prestaged_pairs": 18618,
+      "prefill_prestage_hit_pairs": 14272,
+      "prefill_ids_sync_ms": 3682.64,
+      "prefill_stage_ms": 82.808,
+      "prefill_drain_ms": 0.008
+    },
+    "unit_tests_rocm0": {
+      "test-target-greedy-argmax": "ALL PASSED (17 ok checks)",
+      "test-moe-cache-ops": "24/25 (fill 5/5, cache 15/15, host-call 4/4 PASS; synthetic borrow probe mismatch is known benign rdna-boosts Issue #323 quirk)",
+      "GATED_DELTA_PRODUCT": "35/35 PASS",
+      "ARGMAX": "12/12 PASS",
+      "LIGHTNING_INDEXER": "374/374 PASS",
+      "MUL_MAT": "1071 OK, 0 FAIL (60s run after mm.cu tiling)"
+    }
+  },
+  "flash_422b_default_path_check": {
+    "verified_tree_sha": "0540a4478042e58afd1612c17b5d3b19d9fc708c",
+    "repo": "Xylolabs/NemoChonk-Flash-422B-A24B-Preview-GSQ-RCO-GGUF",
+    "quant": "IQ2_XXS",
+    "mmproj": "ggml-org Q8_0 mmproj",
+    "ctx_size": 262144,
+    "ubatch_size": 1024,
+    "moe_cache_mib": 16000,
+    "limit_host_experts": 92,
+    "upstream_moe_cache": false,
+    "load_s": 44.77,
+    "arena_gib": 12.75,
+    "arena_mib": 12795.0,
+    "vram_after_load_mib": 31314.4,
+    "vram_after_run_mib": 31565.8,
+    "vram_total_mib": 32624.0,
+    "results": {
+      "prompt_a": {
+        "pass": true,
+        "expected": "ZEBRA-111, ZEBRA-2220, ZEBRA-3885",
+        "prompt_n": 699,
+        "prompt_tps": 103.55,
+        "predicted_n": 60,
+        "decode_tps": 9.55,
+        "moe_arena_hit_rate": 0.6579
+      },
+      "prompt_b": {
+        "pass": true,
+        "expected": "42, Alpha-44",
+        "prompt_n": 1718,
+        "prompt_tps": 196.29,
+        "predicted_n": 80,
+        "decode_tps": 13.70,
+        "moe_arena_hit_rate": 0.6873
+      }
+    }
+  },
+  "muse_glimmer_15_dflash2_check": {
+    "verified_on_sha": "80a3b20e",
+    "note": "Differs from 0540a447 only in NemoChonk rs_replay exclusion and large-N rocBLAS tiling",
+    "ctx_size": 524288,
+    "kv_type": "f16",
+    "spec_type": "draft-dflash2",
+    "spec_draft_n_max": 5,
+    "mmproj": true,
+    "load_s": 19.03,
+    "vram_after_load_mib": 27160.0,
+    "vram_after_run_mib": 27214.8,
+    "vram_total_mib": 32624.0,
+    "dflash2_errors": 0,
+    "results": {
+      "car_wash_t0": {
+        "prompt_n": 174,
+        "prompt_tps": 535.18,
+        "predicted_n": 512,
+        "decode_tps": 74.66,
+        "draft_n": 841,
+        "draft_n_accepted": 342,
+        "accept_rate_pct": 40.67,
+        "coherent": true
+      },
+      "quicksort_t0": {
+        "prompt_n": 23,
+        "prompt_tps": 181.22,
+        "predicted_n": 512,
+        "decode_tps": 79.81,
+        "draft_n": 788,
+        "draft_n_accepted": 353,
+        "accept_rate_pct": 44.80,
+        "coherent": true
       }
     }
   }

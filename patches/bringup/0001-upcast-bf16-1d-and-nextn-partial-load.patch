@@ -1,26 +1,29 @@
-From 7a97545bebf9e65a30c0155b2bcb4e3ae7bdf03d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
-Date: Sat, 19 Dec 2026 20:20:58 +0000
-Subject: [PATCH] model: add LLAMA_UPCAST_BF16_1D and support combined
- NemoChonk base+MTP GGUFs
+Date: Mon, 21 Dec 2026 16:11:24 +0000
+Subject: [PATCH 01/15] model: add LLAMA_UPCAST_BF16_1D and allow partial load
+ for nextn GGUFs
 
+Ported from radpaca.cpp bringup/0003 (7a97545b):
 - src/llama-model-loader.cpp: when LLAMA_UPCAST_BF16_1D is non-zero, upcast
   1D BF16 tensors to F32 on load.
-- src/llama-model.cpp, src/models/nemochonk.cpp: allow loading NemoChonk
-  GGUFs that bundle MTP layers alongside base weights when load_mtp is false.
+- src/llama-model.cpp: pass hparams.n_layer_nextn > 0 to done_getting_tensors()
+  for combined base+MTP GGUFs.
+
+Note: src/models/nemochonk.cpp in rdna-boosts r581 (8fbfd9ba) already uses
+nextn_flags(ml) to handle combined base+MTP and draft-only MTP GGUFs.
 
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
 ---
  src/llama-model-loader.cpp | 40 +++++++++++++++++++++++++++++++++++++-
  src/llama-model.cpp        |  2 +-
- src/models/nemochonk.cpp   | 10 ++++++----
- 3 files changed, 46 insertions(+), 6 deletions(-)
+ 2 files changed, 40 insertions(+), 2 deletions(-)
 
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 7dcb79430d2e5a04880eb4a628bdd48df5e5c34a..3ad8ac29b01d7df99d3ae5c4d3bf5875e1c974ab 100644
+index 38d2214b..2da9acb6 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -2062,6 +2062,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -2242,6 +2242,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      }
  
      ggml_tensor t_meta = *cur;
@@ -28,7 +31,7 @@ index 7dcb79430d2e5a04880eb4a628bdd48df5e5c34a..3ad8ac29b01d7df99d3ae5c4d3bf5875
      if (flags & TENSOR_ALLOW_RESHAPE) {
          for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
              t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
-@@ -2075,7 +2076,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -2255,7 +2256,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
      }
  
@@ -54,7 +57,7 @@ index 7dcb79430d2e5a04880eb4a628bdd48df5e5c34a..3ad8ac29b01d7df99d3ae5c4d3bf5875
  
      ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
      if (buft == nullptr) {
-@@ -2514,6 +2532,26 @@ bool llama_model_loader::load_all_data(
+@@ -2695,6 +2713,26 @@ bool llama_model_loader::load_all_data(
  
          size_t n_size = ggml_nbytes(cur);
  
@@ -82,53 +85,15 @@ index 7dcb79430d2e5a04880eb4a628bdd48df5e5c34a..3ad8ac29b01d7df99d3ae5c4d3bf5875
          // into its slot -- the buffered `pread` arm (15.7 GB/s measured, and it needs no alignment round-out,
          // unlike `O_DIRECT` whose 4096-byte requirement a 32-byte-aligned GGUF offset cannot meet).  Two
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 89c9d712c11191f29a69b3c357278cbaa1307cbe..f3e7650c1ae2a0576507a114ccd1060fc7247c55 100644
+index f16be419..bc3685bd 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2339,7 +2339,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2332,7 +2332,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          post_arch_tensors(ml);
      }
  
 -    ml.done_getting_tensors();
 +    ml.done_getting_tensors(hparams.n_layer_nextn > 0);
  
-     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
-         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
-diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 7984d26222cce80706d33e0faeb48b48d909bd4a..0b45bae1129c6cfbf5370331bd712dfda08b830a 100644
---- a/src/models/nemochonk.cpp
-+++ b/src/models/nemochonk.cpp
-@@ -88,8 +88,8 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
+     pimpl->lazy_pool_size = ml.lazy.pool_bytes;
  
-     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-     output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
--    const bool draft = n_layer_nextn > 0;
--    if (draft && !ml.load_mtp) {
-+    const bool draft = ml.load_mtp;
-+    if (n_layer_nextn > 0 && !ml.load_mtp && ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_NORM, "weight").str().c_str()) == nullptr) {
-         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
-     }
-     if (!draft) {
-@@ -97,7 +97,8 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
-         hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, 0);
-     }
- 
--    for (int i = draft ? n_layer : 0; i < n_layer_all; ++i) {
-+    const int i_end = draft ? n_layer_all : n_layer;
-+    for (int i = draft ? n_layer : 0; i < i_end; ++i) {
-         auto & l = layers[i];
- 
-         l.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, 0);
-@@ -190,7 +191,8 @@ std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const
- llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
-     llm_build_delta_net_base(params) {
-     const bool draft = params.gtype == LLM_GRAPH_TYPE_DECODER_MTP;
--    if (draft != (hparams.n_layer_nextn > 0)) {
-+    if (draft ? (hparams.n_layer_nextn == 0 || model.layers[hparams.n_layer()].attn_norm == nullptr)
-+              : (model.output_norm == nullptr)) {
-         throw std::runtime_error("NemoChonk requires a separate --mtp draft GGUF");
-     }
-     auto * inp = build_inp_mem_hybrid();
--- 
-2.53.0
-

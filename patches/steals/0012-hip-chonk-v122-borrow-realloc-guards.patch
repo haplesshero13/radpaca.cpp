@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Avery Yen <976748+haplesshero13@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:13:23 +0000
+Subject: [PATCH 13/15] fix(moe-cache): port chonk v1.2.2 borrow/realloc safety
+ guards (Issue #9)
+
+Ported from V3sr/chonk.cpp add252e9:
+- src/llama-context.cpp: add moe_borrow_margin (max 25% or 64 MiB) and
+  moe_borrow_budget (256 MiB VRAM headroom), skip borrowing when pp graph has
+  n_splits_pp > 1, and call borrow_invalidate() unconditionally on every
+  sched_graph_realloc before the backend_ids_changed early return.
+- src/llama-moe-cache.cpp: validate borrowed group init_dev() before
+  committing layer ownership and roll back atomically on failure.
+
+Skipped chonk's graph.cuh / ggml-cuda.cu watch hunks because rdna-boosts
+uses its own keyed HIP graph cache.
+---
+ src/llama-context.cpp   | 51 +++++++++++++++++++++++++++++++++--------
+ src/llama-moe-cache.cpp | 37 +++++++++++++++++++-----------
+ 2 files changed, 66 insertions(+), 22 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 48ec5fff..86c3d0c0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1791,6 +1791,21 @@ void llama_context::sched_new(const sched_params & params) {
+     sched_params_cur = params;
+ }
+ 
++static size_t moe_borrow_margin(size_t need) {
++    return std::max<size_t>(need/4, size_t(64) << 20);
++}
++
++static size_t moe_borrow_budget(size_t have, size_t need, size_t margin, bool check_vram, size_t avail, size_t total) {
++    // Leave room outside the compute buffer for the borrowed group's lookup state and long-context reallocs.
++    if (check_vram && (avail <= (size_t(256) << 20) || avail > total || total == SIZE_MAX)) {
++        return 0;
++    }
++    if (!need || have <= need || have - need <= margin) {
++        return 0;
++    }
++    return have - need - margin;
++}
++
+ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_reserve(const llama_memory_context_i * mctx) {
+     std::vector<std::pair<ggml_backend_t, size_t>> res;
+ 
+@@ -2069,13 +2084,26 @@ void llama_context::sched_reserve() {
+     }
+ 
+     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
+-    for (const auto & [backend, need] : borrow_need) {
+-        const size_t ib     = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
+-        const size_t have   = model.no_alloc() ? backend_buf_exp_size[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
+-        const size_t margin = need/4;
+-        LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
+-                ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
+-        moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
++    if (n_splits_pp > 1 && !borrow_need.empty()) {
++        LLAMA_LOG_INFO("%s: skipping MoE cache borrowing because pp graph has splits = %d > 1\n", __func__, n_splits_pp);
++    } else {
++        for (const auto & [backend, need] : borrow_need) {
++            const size_t ib     = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
++            const size_t have   = model.no_alloc() ? backend_buf_exp_size[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
++            const size_t margin = moe_borrow_margin(need);
++            size_t avail = 0, total = 0;
++            if (!model.no_alloc()) {
++                ggml_backend_dev_memory(ggml_backend_get_device(backend), &avail, &total);
++            }
++            LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
++                    ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
++            const size_t budget = moe_borrow_budget(have, need, margin, !model.no_alloc(), avail, total);
++            if (budget > 0) {
++                moe_cache->borrow(backend, budget, model.no_alloc());
++            } else {
++                LLAMA_LOG_INFO("%s: insufficient headroom for MoE cache borrowing\n", __func__);
++            }
++        }
+     }
+ 
+     // reserve with tg (token generation) graph to get the number of splits and nodes
+@@ -5628,13 +5656,18 @@ llm_graph_params llama_context::graph_params(
+ }
+ 
+ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
++    auto * lctx = static_cast<llama_context *>(user_data);
++
++    // Any graph reallocation can move or overwrite compute-buffer slots aliased by borrowed MoE banks.
++    if (lctx != nullptr && lctx->moe_cache != nullptr) {
++        lctx->moe_cache->borrow_invalidate();
++    }
++
+     // reallocating after the backend assignments changed is expected, trace only the unexpected ones
+     if (backend_ids_changed) {
+         return;
+     }
+ 
+-    auto * lctx = static_cast<llama_context *>(user_data);
+-
+     if (graph_size_changed) {
+         lctx->n_reallocs_diff++;
+     } else {
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 79012d26..664c027f 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2965,15 +2965,36 @@ struct llama_moe_cache::impl {
+                 gb.layers.insert(gb.layers.begin(), *it);
+             }
+         }
+-        gs.layers.erase(std::remove_if(gs.layers.begin(), gs.layers.end(), [&](int32_t il) {
+-            return std::find(gb.layers.begin(), gb.layers.end(), il) != gb.layers.end();
+-        }), gs.layers.end());
+         // nothing is cached yet, else an eviction in the source could write the slot map of a moved layer (see plan)
+         GGML_ASSERT(gs.lru.n_filled == 0 && !gs.dev.dev_newer);
+         gb.lru.init(layers.size(), n_expert, gb.n_slots);
+ 
+         const int32_t ib = (int32_t) groups.size();
++        const bool src_dev_ok = groups[igs].dev.ok;
+         groups.push_back(std::move(gb));
++        // Validate device lookup state before committing layer ownership so tight VRAM rolls back cleanly.
++        if (src_dev_ok) {
++            const size_t before = devices[id].buf_size;
++            devices[id].borrow.ig = ib;
++            try {
++                init_dev(ib, false);
++            } catch (const std::exception & e) {
++                LLAMA_LOG_WARN("%s: %s: %s, skipping MoE cache borrow\n", __func__, name, e.what());
++                groups[ib].dev = {};
++            }
++            if (!groups[ib].dev.ok) {
++                devices[id].borrow.ig = -1;
++                devices[id].borrow.n_bytes = 0;
++                devices[id].buf_size = before;
++                groups.pop_back();
++                return;
++            }
++        }
++        auto & source = groups[igs].layers;
++        const auto & moved = groups[ib].layers;
++        source.erase(std::remove_if(source.begin(), source.end(), [&](int32_t il) {
++            return std::find(moved.begin(), moved.end(), il) != moved.end();
++        }), source.end());
+         // the moved layers keep their bindings, get_experts gives them the banks of each graph
+         for (int32_t il : groups[ib].layers) {
+             layers[il].ig = ib;
+@@ -2989,16 +3010,6 @@ struct llama_moe_cache::impl {
+         devices[id].borrow.ig = ib;
+         LLAMA_LOG_INFO("%s: %s: moved %zu layers (%s) to the compute buffer, %d slots, for ubatches of up to %u tokens\n", __func__,
+             name, groups[ib].layers.size(), ggml_type_name(groups[ib].ref.back()->type), groups[ib].n_slots, borrow_n_tokens);
+-        // like the source, the moved layers are looked up within the graph, with their own state on the device
+-        // the device memory estimate (-fit) does not borrow, so without room for that state they are looked up on the host
+-        if (groups[igs].dev.ok) {
+-            try {
+-                init_dev(ib, false);
+-            } catch (const std::exception & e) {
+-                LLAMA_LOG_WARN("%s: %s: %s, the moved layers are looked up on the host\n", __func__, name, e.what());
+-                groups[ib].dev = {};
+-            }
+-        }
+     }
+ 
+     // once per context, before any graph is computed: the context does not create its scheduler again (see llama_context::sched_new)
